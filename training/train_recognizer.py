@@ -172,15 +172,22 @@ def export_onnx(
     model_cpu = model.cpu().eval()
     dummy = torch.randn(1, 1, height, width)
 
-    torch.onnx.export(
-        model_cpu,
-        dummy,
-        str(onnx_path),
+    import inspect
+    export_kwargs = dict(
         input_names=["image"],
         output_names=["logits"],
         dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17,
         do_constant_folding=True,
+    )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(
+        model_cpu,
+        dummy,
+        str(onnx_path),
+        **export_kwargs,
     )
 
     if quantize_int8:

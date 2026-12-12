@@ -2,22 +2,33 @@
   "detector": {
     "filename": "detector.onnx",
     "architecture": "yolo11n",
-    "input_size": [640, 640],
-    "classes": ["number_cell"],
+    "input_size": [
+      640,
+      640
+    ],
+    "classes": [
+      "number_cell"
+    ],
     "conf_threshold": 0.35,
     "iou_threshold": 0.45
   },
   "recognizer": {
     "filename": "recognizer.onnx",
-    "architecture": "crnn_ctc",
+    "architecture": "parseq",
+    "variant": "parseq_tiny",
     "allowed_chars": "0123456789.,-",
-    "charset": "0123456789.,-",
-    "blank_idx": 0,
-    "num_classes": 14,
+    "charset": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+    "eos_idx": 0,
+    "max_length": 16,
     "input_name": "image",
     "output_name": "logits",
-    "input_size": [32, 128],
-    "input_channels": 1,
-    "confidence_threshold": 0.95
+    "input_size": [
+      32,
+      128
+    ],
+    "input_channels": 3,
+    "quantized_int8": true,
+    "confidence_threshold": 0.95,
+    "updated_at": "2026-12-12T16:14:19.103235+00:00"
   }
 }

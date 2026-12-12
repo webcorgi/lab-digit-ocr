@@ -1,0 +1,23 @@
+# ==============================================================================
+# Stage 1 ONLY: Reproducible CPU Training & ONNX Export Container
+# NEVER deploy this image to Cloud Run! Only copy its exported .onnx outputs
+# into backend/models/.
+# ==============================================================================
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /workspace/training
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install CPU-only PyTorch wheels (~200 MB vs 2.5 GB CUDA wheels)
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch torchvision \
+    && pip install --no-cache-dir \
+        timm pytorch-lightning nltk einops pyyaml tqdm \
+        onnx onnxscript onnxruntime pillow numpy

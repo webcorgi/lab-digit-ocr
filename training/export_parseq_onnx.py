@@ -1,23 +1,28 @@
 """Stage 1B (Alternative): Export Pretrained/Fine-tuned PARSeq to Numeric-Restricted ONNX.
 
-Why this wrapper matters:
-    Standard PARSeq outputs 94+ ASCII characters (A-Z, a-z, punctuation).
-    This script embeds a constant logit mask INSIDE the ONNX graph so every token
-    outside `<eos>` and `0123456789.,-` receives `-1e4` before softmax.
-    Result: The exported `recognizer.onnx` physically cannot confuse `0` with `O`
-    or `1` with `l`/`I`, and runs purely on `onnxruntime` (CPU) with zero PyTorch!
+Why this custom ONNX wrapper matters:
+    1. Uses PARSeq's full `charset_train` (94 chars -> 95 logits) which includes ALL
+       required numeric characters and punctuation (`0123456789.,-`).
+    2. Injects the `-1e4` dictionary penalty INSIDE every autoregressive step AND
+       iterative refinement pass so PARSeq's Transformer decoder never feeds letters
+       like `O`, `l`, or `I` into subsequent decoding steps.
+    3. Fixes `max_length` (default 16 chars) with static unrolling (no dynamic early
+       `break`) so ONNX tracing never truncates output length prematurely.
+    4. Runs purely on `onnxruntime` (CPUExecutionProvider) with zero PyTorch!
 
-Usage (Local GPU / Google Colab):
+Usage (Local PC / Google Colab / Docker):
     python export_parseq_onnx.py \
         --variant parseq_tiny \
-        --export-dir ../backend/models \
-        --quantize-int8
+        --max-length 16 \
+        --quantize-int8 \
+        --export-dir ../backend/models
 """
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 
@@ -28,18 +33,86 @@ from charset import ALLOWED_CHARS, build_parseq_allowed_mask
 
 
 class NumericMaskedPARSeq(nn.Module):
-    """Wraps PARSeq with an embedded dictionary restriction mask for `0123456789.,-`."""
+    """ONNX-traceable PARSeq wrapper with embedded `0123456789.,-` logit masking."""
 
-    def __init__(self, parseq_model: nn.Module, allowed_mask: torch.Tensor) -> None:
+    def __init__(
+        self,
+        parseq_system: nn.Module,
+        allowed_mask: torch.Tensor,
+        max_length: int = 16,
+    ) -> None:
         super().__init__()
-        self.model = parseq_model
-        # Mask shape: (1, 1, vocab_size); disallowed tokens get -1e4 logit penalty
-        penalty = torch.where(allowed_mask, torch.zeros_like(allowed_mask, dtype=torch.float32), torch.full_like(allowed_mask, -1e4, dtype=torch.float32))
+        self.core = parseq_system.model
+        self.eos_id: int = int(parseq_system.tokenizer.eos_id)
+        self.bos_id: int = int(parseq_system.tokenizer.bos_id)
+        self.pad_id: int = int(parseq_system.tokenizer.pad_id)
+        self.max_length: int = min(max_length, int(self.core.max_label_length))
+
+        penalty = torch.where(
+            allowed_mask,
+            torch.zeros_like(allowed_mask, dtype=torch.float32),
+            torch.full_like(allowed_mask, -1e4, dtype=torch.float32),
+        )
         self.register_buffer("logit_penalty", penalty.view(1, 1, -1))
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
-        logits = self.model(image)  # (B, max_label_length + 1, vocab_size)
-        return logits + self.logit_penalty
+        bs = image.shape[0]
+        device = image.device
+        num_steps = self.max_length + 1  # +1 for <eos>
+
+        memory = self.core.encode(image)
+        pos_queries = self.core.pos_queries[:, :num_steps].expand(bs, -1, -1)
+        tgt_mask = query_mask = torch.triu(
+            torch.ones((num_steps, num_steps), dtype=torch.bool, device=device), 1
+        )
+
+        if self.core.decode_ar:
+            # Build token history via tensor concatenation (ONNX-clean, no in-place slice assign issues)
+            bos = torch.full((bs, 1), self.bos_id, dtype=torch.long, device=device)
+            tgt_tokens = bos
+            step_logits: list[torch.Tensor] = []
+
+            for i in range(num_steps):
+                j = i + 1
+                tgt_out = self.core.decode(
+                    tgt_tokens,
+                    memory,
+                    tgt_mask[:j, :j],
+                    tgt_query=pos_queries[:, i:j],
+                    tgt_query_mask=query_mask[i:j, :j],
+                )
+                p_i = self.core.head(tgt_out) + self.logit_penalty
+                step_logits.append(p_i)
+                if j < num_steps:
+                    next_tok = p_i.argmax(dim=-1)  # (bs, 1)
+                    tgt_tokens = torch.cat([tgt_tokens, next_tok], dim=1)
+
+            logits = torch.cat(step_logits, dim=1)
+        else:
+            tgt_in = torch.full((bs, 1), self.bos_id, dtype=torch.long, device=device)
+            tgt_out = self.core.decode(tgt_in, memory, tgt_query=pos_queries)
+            logits = self.core.head(tgt_out) + self.logit_penalty
+
+        if self.core.refine_iters:
+            # Cloze mask: tgt_in is shifted right by <bos> so position i must mask token i+1 (superdiagonal k=1)
+            refine_mask = torch.diag(
+                torch.ones(num_steps - 1, dtype=torch.bool, device=device), diagonal=1
+            )
+            bos = torch.full((bs, 1), self.bos_id, dtype=torch.long, device=device)
+            for _ in range(self.core.refine_iters):
+                tgt_in = torch.cat([bos, logits[:, :-1].argmax(dim=-1)], dim=1)
+                tgt_padding_mask = (tgt_in == self.eos_id).to(torch.int64).cumsum(dim=-1) > 0
+                tgt_out = self.core.decode(
+                    tgt_in,
+                    memory,
+                    refine_mask,
+                    tgt_padding_mask,
+                    pos_queries,
+                    refine_mask,
+                )
+                logits = self.core.head(tgt_out) + self.logit_penalty
+
+        return logits
 
 
 def main() -> None:
@@ -50,47 +123,66 @@ def main() -> None:
         default="parseq_tiny",
         help="parseq_tiny (~24MB FP32 / ~7MB INT8) is strongly recommended for <0.5GB Cloud Run",
     )
+    parser.add_argument("--max-length", type=int, default=16, help="Max numeric string length (e.g. 16 chars)")
     parser.add_argument("--checkpoint", type=Path, default=None, help="Optional fine-tuned PARSeq .ckpt/.pt")
-    parser.add_argument("--quantize-int8", action="store_true", help="Quantize ONNX weights to INT8 (~75% smaller)")
+    parser.add_argument("--quantize-int8", action="store_true", help="Quantize ONNX weights to INT8 (~70% smaller)")
     parser.add_argument("--export-dir", type=Path, default=Path("../backend/models"))
     args = parser.parse_args()
 
     print(f"[PARSeq Export] Loading {args.variant} from torch.hub (baudm/parseq)...")
-    parseq = torch.hub.load("baudm/parseq", args.variant, pretrained=True)
+    parseq = torch.hub.load("baudm/parseq", args.variant, pretrained=True, trust_repo=True)
     if args.checkpoint and args.checkpoint.exists():
         state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         parseq.load_state_dict(state["state_dict"] if "state_dict" in state else state, strict=False)
         print(f"[PARSeq Export] Loaded fine-tuned weights from {args.checkpoint}")
 
     parseq.eval()
-    charset_str = parseq.hparams.charset_test
+    # IMPORTANT: Use charset_train (94 chars) so '.', ',', '-' are ALL present in the output head!
+    charset_str = str(parseq.hparams.charset_train)
     img_h, img_w = parseq.hparams.img_size
 
-    mask_np = build_parseq_allowed_mask(charset_str, eos_idx=0)
+    mask_np = build_parseq_allowed_mask(charset_str, eos_idx=int(parseq.tokenizer.eos_id))
     allowed_count = int(mask_np.sum()) - 1  # excluding <eos>
-    print(f"[PARSeq Export] Vocab size={len(mask_np)} -> Restricted to <eos> + {allowed_count} numeric tokens ({ALLOWED_CHARS})")
+    print(
+        f"[PARSeq Export] Vocab size={len(mask_np)} -> Restricted to <eos> + {allowed_count}/13 numeric tokens ({ALLOWED_CHARS})"
+    )
+    if allowed_count != len(ALLOWED_CHARS):
+        missing = [ch for ch in ALLOWED_CHARS if ch not in charset_str]
+        raise RuntimeError(f"PARSeq charset missing required numeric chars: {missing}")
 
-    wrapped = NumericMaskedPARSeq(parseq, torch.from_numpy(mask_np)).eval()
+    wrapped = NumericMaskedPARSeq(
+        parseq,
+        torch.from_numpy(mask_np),
+        max_length=args.max_length,
+    ).eval()
+
     args.export_dir.mkdir(parents=True, exist_ok=True)
     onnx_path = args.export_dir / "recognizer.onnx"
 
     dummy = torch.randn(1, 3, img_h, img_w)
-    torch.onnx.export(
-        wrapped,
-        dummy,
-        str(onnx_path),
+    export_kwargs = dict(
         input_names=["image"],
         output_names=["logits"],
         dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17,
         do_constant_folding=True,
     )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    with torch.no_grad():
+        torch.onnx.export(
+            wrapped,
+            dummy,
+            str(onnx_path),
+            **export_kwargs,
+        )
 
     if args.quantize_int8:
         from onnxruntime.quantization import QuantType, quantize_dynamic
 
-        tmp_fp32 = args.export_dir / "recognizer_fp32.onnx"
-        onnx_path.replace(tmp_fp32)
+        tmp_fp32 = export_dir_tmp = args.export_dir / "recognizer_fp32.onnx"
+        onnx_path.replace(export_dir_tmp)
         quantize_dynamic(
             model_input=str(tmp_fp32),
             model_output=str(onnx_path),
@@ -106,7 +198,8 @@ def main() -> None:
         "variant": args.variant,
         "allowed_chars": ALLOWED_CHARS,
         "charset": charset_str,
-        "eos_idx": 0,
+        "eos_idx": int(parseq.tokenizer.eos_id),
+        "max_length": wrapped.max_length,
         "input_name": "image",
         "output_name": "logits",
         "input_size": [img_h, img_w],
