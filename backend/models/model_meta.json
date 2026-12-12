@@ -1,0 +1,23 @@
+{
+  "detector": {
+    "filename": "detector.onnx",
+    "architecture": "yolo11n",
+    "input_size": [640, 640],
+    "classes": ["number_cell"],
+    "conf_threshold": 0.35,
+    "iou_threshold": 0.45
+  },
+  "recognizer": {
+    "filename": "recognizer.onnx",
+    "architecture": "crnn_ctc",
+    "allowed_chars": "0123456789.,-",
+    "charset": "0123456789.,-",
+    "blank_idx": 0,
+    "num_classes": 14,
+    "input_name": "image",
+    "output_name": "logits",
+    "input_size": [32, 128],
+    "input_channels": 1,
+    "confidence_threshold": 0.95
+  }
+}

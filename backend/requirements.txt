@@ -1,0 +1,12 @@
+# ==============================================================================
+# Stage 2: Cloud Run CPU-Only Inference Dependencies (< 0.5 GB Docker Image)
+# NEVER add torch, torchvision, tensorflow, ultralytics, or CUDA packages here!
+# ==============================================================================
+fastapi>=0.115.0,<1.0.0
+uvicorn>=0.32.0,<1.0.0
+python-multipart>=0.0.18,<1.0.0
+onnxruntime>=1.19.0,<2.0.0
+pillow>=10.4.0,<12.0.0
+numpy>=1.26.4,<3.0.0
+openpyxl>=3.1.5,<4.0.0
+pydantic>=2.9.0,<3.0.0

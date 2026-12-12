@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+service-account*.json
+
+# Stage 1: Heavy Training Artifacts (Never ship to Cloud Run)
+training/data/
+training/runs/
+training/checkpoints/
+training/exports/
+*.pt
+*.pth
+*.ckpt
+
+# Stage 2: Runtime Models & Active Learning Uploads
+# Drop trained detector.onnx & recognizer.onnx into backend/models/ before Cloud Run deploy.
+backend/models/*.onnx
+backend/active_learning_data/
+
+# Stage 3: Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.wrangler/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,15 @@
+# ==============================================================================
+# Stage 1: Training & ONNX Export Dependencies (Local PC or Google Colab ONLY)
+# NEVER install these packages in backend/ or Cloud Run Docker images!
+# ==============================================================================
+torch>=2.2.0
+torchvision>=0.17.0
+ultralytics>=8.3.0
+timm>=1.0.0
+onnx>=1.16.0
+onnxslim>=0.1.35
+onnxruntime>=1.19.0
+pillow>=10.4.0
+numpy>=1.26.0
+tqdm>=4.66.0
+pyyaml>=6.0.2

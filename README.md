@@ -1,0 +1,73 @@
+# 연구실 필기체 숫자 인식 & 엑셀(`.xlsx`) 변환 웹서비스 (`lab-digit-ocr`)
+
+대학 연구실 측정표·실험노트의 **손글씨 숫자 이미지**를 업로드하면 초경량 CPU 전용 ONNX AI 모델로 숫자를 인식해 **엑셀(`.xlsx`)**로 변환해 주는 **월 유지비 0원(무료 구간 내)** 서버리스 웹서비스입니다.
+
+---
+
+## 핵심 아키텍처 원칙 (월 유지비 0원)
+
+| 구분 | 구성 요소 | 무료 유지 제약 준수 |
+|---|---|---|
+| **1단계: 학습 (완전 분리)** | 로컬 PC / Google Colab (`training/`) | PyTorch, YOLO11, PARSeq/DigitCRNN 학습 후 `.onnx`만 추출 |
+| **2단계: 추론 백엔드** | Google Cloud Run (`backend/`, CPU 전용) | `python:3.11-slim`, PyTorch/TF/CUDA 미포함, 도커 이미지 `< 0.5 GB`, `min-instances=0`, `1 vCPU / 1 GiB` |
+| **저장소 관리** | Artifact Registry (`deploy/artifact-cleanup-policy.json`) | 최신 버전 **1개만 유지**하여 0.5 GB 무료 한도 초과 방지 |
+| **3단계: 정적 프론트엔드** | Cloudflare Pages (`frontend/`) | React + Vite 정적 배포 (무료 무제한 대역폭), 저신뢰도(`<95%`) 셀 강조·수정·엑셀 다운로드 |
+| **출력 문자집합 강제** | `0123456789.,-` (13자 고정) | 모델 출력층/로짓 마스크 + 런타임 디코더 2중 강제 차단 |
+| **Active Learning** | 신뢰도 `< 95%` 크롭 자동 표시 & 오답 수집 | 오답 100~200장 누적 → 로컬/Colab 재학습 → `recognizer.onnx` 교체 후 재배포 |
+
+---
+
+## 폴더 구조
+
+```text
+lab-digit-ocr/
+├── training/                 # [1단계] 학습 및 ONNX 변환 (배포 이미지에 절대 미포함)
+│   ├── charset.py            # 허용 문자집합 0123456789.,- 상수 & CTC/PARSeq 마스크
+│   ├── models/digit_crnn.py  # 초경량 숫자열 CRNN (~3 MB FP32 / ~0.9 MB INT8)
+│   ├── synthetic_data.py     # 합성 연구실 표/숫자 데이터셋 생성기
+│   ├── train_detector.py     # YOLO11n 표 내 숫자 셀 탐지 학습 + detector.onnx 추출
+│   ├── train_recognizer.py   # DigitCRNN 학습 + Active Learning 병합 + recognizer.onnx 추출
+│   ├── export_parseq_onnx.py # 사전학습 PARSeq-Tiny 숫자 마스킹 ONNX 변환기
+│   ├── verify_onnx.py        # PyTorch 없이 CPU onnxruntime 단독 검증
+│   ├── active_learning_merge.py # 오답 100~200장 병합 도구
+│   └── notebooks/colab_train_pipeline.ipynb
+│
+├── backend/                  # [2단계] Google Cloud Run CPU 전용 추론 API
+│   ├── Dockerfile            # python:3.11-slim (< 0.5 GB)
+│   ├── requirements.txt      # FastAPI + uvicorn + onnxruntime(CPU) + openpyxl + Pillow + NumPy
+│   ├── models/               # detector.onnx, recognizer.onnx, model_meta.json 배치 위치
+│   ├── app/
+│   │   ├── main.py           # /health, /api/v1/recognize, /api/v1/export-xlsx, /api/v1/feedback
+│   │   ├── inference.py      # CPU ONNXRuntime 추론 (YOLO11 + PARSeq/DigitCRNN + 격자 폴백)
+│   │   ├── preprocessing.py  # 순수 Pillow+NumPy 전처리 및 행·열 클러스터링
+│   │   ├── charset.py        # 출력 문자집합 0123456789.,- 강제 디코더
+│   │   ├── excel_exporter.py # openpyxl .xlsx 생성 (저신뢰도 강조 + 검수필요목록 시트)
+│   │   └── active_learning.py
+│   ├── deploy/
+│   │   ├── artifact-cleanup-policy.json  # Artifact Registry 최신 1개 버전 유지 정책
+│   │   ├── setup-gcp-free-tier.sh        # GCP 무료 구간 1회 초기 설정
+│   │   ├── cloud-run-deploy.ps1          # Windows PowerShell 배포 + 0.5GB 자동 게이트
+│   │   └── cloud-run-deploy.sh           # Linux/macOS 배포 + 0.5GB 자동 게이트
+│   └── tests/                # Pytest 단위/통합 테스트 (실제 CPU ONNXRuntime 실행 검증)
+│
+├── frontend/                 # [3단계] Cloudflare Pages 정적 웹 UI
+│   ├── wrangler.toml
+│   ├── public/_headers
+│   └── src/                  # 드래그 업로드, 바운딩박스 오버레이, 저신뢰도 셀 편집, 엑셀 다운로드, 오답 수집
+│
+└── docs/
+    ├── STAGE1_TRAINING.md    # 1단계 상세 가이드
+    ├── STAGE2_CLOUD_RUN.md   # 2단계 상세 가이드 (Cleanup Policy 포함)
+    └── STAGE3_FRONTEND.md    # 3단계 Cloudflare Pages 연동 & Active Learning 운영 가이드
+```
+
+---
+
+## 단계별 빠른 시작
+
+1. **[1단계: 로컬/Colab 학습 및 ONNX 변환](docs/STAGE1_TRAINING.md)**
+   - `training/notebooks/colab_train_pipeline.ipynb` 또는 로컬에서 `detector.onnx` + `recognizer.onnx` 생성 → `backend/models/` 복사
+2. **[2단계: FastAPI CPU 백엔드 및 Cloud Run 무료 배포](docs/STAGE2_CLOUD_RUN.md)**
+   - `setup-gcp-free-tier.sh`로 Artifact Registry 1버전 정리 정책 적용 → `cloud-run-deploy.ps1`(또는 `.sh`)로 `min-instances=0`, `1 vCPU`, `1 GiB`, 이미지 `< 0.5 GB` 배포
+3. **[3단계: Cloudflare Pages 정적 프론트엔드 연동](docs/STAGE3_FRONTEND.md)**
+   - `VITE_API_BASE_URL`에 Cloud Run URL 설정 후 Cloudflare Pages 배포 → 업로드·검수·`.xlsx` 다운로드·오답 수집 완료

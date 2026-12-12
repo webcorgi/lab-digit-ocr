@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/activelearningpanel.tsx","./src/components/imageoverlaypreview.tsx","./src/components/resulttableeditor.tsx","./src/components/uploaddropzone.tsx"],"version":"5.9.3"}

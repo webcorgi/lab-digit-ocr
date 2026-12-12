@@ -1,0 +1,154 @@
+"""FastAPI endpoint integration tests (/health, /recognize, /export-xlsx, /feedback)."""
+
+from __future__ import annotations
+
+import base64
+import io
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+from PIL import Image
+
+from app.config import Settings
+from app.main import create_app
+from tests.conftest import create_ruled_table_image
+
+
+def _make_test_client(model_dir: Path, al_dir: Path) -> TestClient:
+    cfg = Settings(
+        app_name="Test Lab OCR",
+        model_dir=model_dir,
+        active_learning_dir=al_dir,
+        confidence_threshold=0.95,
+        max_upload_bytes=5 * 1024 * 1024,
+        max_cells_per_image=100,
+        allowed_origins=["http://localhost:5173", "https://*.pages.dev"],
+        retrain_min_samples=100,
+        retrain_target_samples=200,
+    )
+    return TestClient(create_app(cfg))
+
+
+def test_health_and_missing_model_503(tmp_path: Path):
+    empty_models = tmp_path / "empty_models"
+    empty_models.mkdir()
+    client = _make_test_client(empty_models, tmp_path / "al")
+
+    res = client.get("/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "models_missing"
+    assert body["recognizer_loaded"] is False
+    assert body["allowed_chars"] == "0123456789.,-"
+
+    png = create_ruled_table_image()
+    rec = client.post("/api/v1/recognize", files={"file": ("sheet.png", png, "image/png")})
+    assert rec.status_code == 503
+
+
+def test_recognize_export_and_active_learning_endpoints(temp_onnx_models_dir: Path, tmp_path: Path):
+    client = _make_test_client(temp_onnx_models_dir, tmp_path / "al")
+
+    health = client.get("/health").json()
+    assert health["status"] == "ok"
+    assert health["detector_loaded"] is True
+    assert health["recognizer_loaded"] is True
+
+    # 1. Recognize table image
+    png = create_ruled_table_image(rows=2, cols=2)
+    rec = client.post(
+        "/api/v1/recognize",
+        files={"file": ("lab_sheet.png", png, "image/png")},
+        data={"mode": "table", "confidence_threshold": "0.95"},
+    )
+    assert rec.status_code == 200
+    data = rec.json()
+    assert data["total_cells"] == 2
+    assert data["cells"][0]["text"] == "-12.45"
+
+    # 2. Export edited result to .xlsx
+    export_res = client.post(
+        "/api/v1/export-xlsx",
+        json={
+            "filename": "exp_result.xlsx",
+            "rows": data["rows"],
+            "cols": data["cols"],
+            "confidence_threshold": 0.95,
+            "cells": [
+                {
+                    "row": c["row"],
+                    "col": c["col"],
+                    "text": c["text"],
+                    "confidence": c["confidence"],
+                    "needs_review": c["needs_review"],
+                    "edited": False,
+                    "original_text": c["text"],
+                }
+                for c in data["cells"]
+            ],
+        },
+    )
+    assert export_res.status_code == 200
+    assert "spreadsheetml" in export_res.headers["content-type"]
+    wb = load_workbook(io.BytesIO(export_res.content))
+    assert wb["인식결과"]["B2"].value == -12.45
+
+    # 3. Direct one-shot recognize-to-xlsx endpoint
+    direct = client.post(
+        "/api/v1/recognize-to-xlsx",
+        files={"file": ("lab_sheet.png", png, "image/png")},
+    )
+    assert direct.status_code == 200
+    assert len(direct.content) > 1000
+
+    # 4. Submit Active Learning feedback with valid crop + invalid label rejection
+    crop_buf = io.BytesIO()
+    Image.new("L", (64, 24), color=240).save(crop_buf, format="PNG")
+    crop_uri = "data:image/png;base64," + base64.b64encode(crop_buf.getvalue()).decode("ascii")
+
+    fb = client.post(
+        "/api/v1/feedback",
+        json={
+            "source_filename": "lab_sheet.png",
+            "samples": [
+                {
+                    "cell_id": "r0_c0_0",
+                    "original_text": "-12.45",
+                    "corrected_text": "-12.48",
+                    "confidence": 0.84,
+                    "crop_base64": crop_uri,
+                },
+                {
+                    "cell_id": "r0_c1_1",
+                    "original_text": "abc",
+                    "corrected_text": "INVALID_ALPHA",
+                    "confidence": 0.40,
+                    "crop_base64": crop_uri,
+                },
+            ],
+        },
+    )
+    assert fb.status_code == 200
+    fb_body = fb.json()
+    assert fb_body["saved_count"] == 1
+    assert fb_body["rejected_count"] == 1
+    assert fb_body["total_accumulated"] == 1
+    assert fb_body["retrain_recommended"] is False
+
+    exported_jsonl = client.get("/api/v1/feedback/export")
+    assert exported_jsonl.status_code == 200
+    assert "-12.48" in exported_jsonl.text
+
+
+def test_cors_wildcard_supports_cloudflare_pages(temp_onnx_models_dir: Path, tmp_path: Path):
+    client = _make_test_client(temp_onnx_models_dir, tmp_path / "al")
+    res = client.options(
+        "/api/v1/recognize",
+        headers={
+            "Origin": "https://lab-digit-ocr.pages.dev",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers.get("access-control-allow-origin") == "https://lab-digit-ocr.pages.dev"
