@@ -65,9 +65,14 @@ lab-digit-ocr/
 
 ## 단계별 빠른 시작
 
+0. **로컬 즉시 실행 (사전 변환된 `PARSeq-Tiny` ONNX 9.40 MB 포함)**
+   ```powershell
+   .\scripts\run-local.ps1
+   # 백엔드: http://127.0.0.1:8088  |  프론트엔드: http://127.0.0.1:5173
+   ```
 1. **[1단계: 로컬/Colab 학습 및 ONNX 변환](docs/STAGE1_TRAINING.md)**
-   - `training/notebooks/colab_train_pipeline.ipynb` 또는 로컬에서 `detector.onnx` + `recognizer.onnx` 생성 → `backend/models/` 복사
+   - 기본 `backend/models/recognizer.onnx`(사전학습 `PARSeq-Tiny` 숫자 마스킹 INT8, 9.40 MB)가 포함되어 바로 실행 가능하며, 연구실 맞춤 재학습·`YOLO11n` 추가는 `training/notebooks/colab_train_pipeline.ipynb` 또는 `training/Dockerfile.train`으로 수행합니다.
 2. **[2단계: FastAPI CPU 백엔드 및 Cloud Run 무료 배포](docs/STAGE2_CLOUD_RUN.md)**
-   - `setup-gcp-free-tier.sh`로 Artifact Registry 1버전 정리 정책 적용 → `cloud-run-deploy.ps1`(또는 `.sh`)로 `min-instances=0`, `1 vCPU`, `1 GiB`, 이미지 `< 0.5 GB` 배포
+   - 로컬에서 `setup-gcp-free-tier.sh` + `cloud-run-deploy.ps1` 실행, 또는 GitHub Secrets(`GCP_PROJECT_ID`, `GCP_SA_KEY`) 등록 후 Actions **Deploy Backend to Google Cloud Run** 워크플로우 1클릭 실행
 3. **[3단계: Cloudflare Pages 정적 프론트엔드 연동](docs/STAGE3_FRONTEND.md)**
-   - `VITE_API_BASE_URL`에 Cloud Run URL 설정 후 Cloudflare Pages 배포 → 업로드·검수·`.xlsx` 다운로드·오답 수집 완료
+   - Cloudflare Pages에서 `webcorgi/lab-digit-ocr` (`frontend` / `npm run build` / `dist`) GitHub 연동, 또는 GitHub Secrets(`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) 등록 후 Actions **Deploy Frontend to Cloudflare Pages** 워크플로우 1클릭 실행

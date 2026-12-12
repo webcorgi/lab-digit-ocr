@@ -28,8 +28,10 @@ training/exports/
 *.ckpt
 
 # Stage 2: Runtime Models & Active Learning Uploads
-# Drop trained detector.onnx & recognizer.onnx into backend/models/ before Cloud Run deploy.
+# Keep the lightweight pre-built recognizer.onnx (<10MB) tracked for instant Cloud Run deploy;
+# ignore large/experimental detector or temporary ONNX variants by default.
 backend/models/*.onnx
+!backend/models/recognizer.onnx
 backend/active_learning_data/
 
 # Stage 3: Frontend

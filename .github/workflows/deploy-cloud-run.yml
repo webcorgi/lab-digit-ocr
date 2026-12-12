@@ -1,0 +1,65 @@
+name: Deploy Backend to Google Cloud Run ($0 Free Tier)
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "GCP Region"
+        default: "asia-northeast3"
+      service_name:
+        description: "Cloud Run Service Name"
+        default: "lab-digit-ocr-api"
+      allowed_origins:
+        description: "Comma-separated CORS allowed origins"
+        default: "https://*.pages.dev,http://localhost:5173"
+
+jobs:
+  deploy-cloud-run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify required GCP secrets exist
+        run: |
+          if [ -z "${{ secrets.GCP_PROJECT_ID }}" ] || [ -z "${{ secrets.GCP_SA_KEY }}" ]; then
+            echo "::error::Set GitHub Secrets GCP_PROJECT_ID and GCP_SA_KEY before running Cloud Run deployment."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Ensure Artifact Registry & Keep-1-Version Cleanup Policy (<0.5 GB Free Limit)
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ inputs.region }}
+        run: |
+          gcloud config set project "$PROJECT_ID"
+          gcloud artifacts repositories describe lab-digit-ocr --location="$REGION" >/dev/null 2>&1 || \
+            gcloud artifacts repositories create lab-digit-ocr \
+              --repository-format=docker \
+              --location="$REGION" \
+              --description="Lab Digit OCR CPU-only ONNX backend"
+          gcloud artifacts repositories set-cleanup-policies lab-digit-ocr \
+            --location="$REGION" \
+            --policy=backend/deploy/artifact-cleanup-policy.json
+
+      - name: Build, Size-Check (<500 MB), Push & Deploy Cloud Run (min-instances=0, 1 vCPU, 1 GiB)
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ inputs.region }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          ALLOWED_ORIGINS: ${{ inputs.allowed_origins }}
+        run: |
+          chmod +x backend/deploy/cloud-run-deploy.sh
+          ./backend/deploy/cloud-run-deploy.sh \
+            "$PROJECT_ID" "$REGION" "lab-digit-ocr" "$SERVICE_NAME" "$ALLOWED_ORIGINS"

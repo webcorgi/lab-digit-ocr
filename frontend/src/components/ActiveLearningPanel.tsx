@@ -67,7 +67,9 @@ export const ActiveLearningPanel: React.FC<ActiveLearningPanelProps> = ({
             disabled={candidates.length === 0}
             onClick={handleDownloadLocalJson}
           >
-            오답 번들(.json) 로컬 저장 ({editedOnly.length > 0 ? editedOnly.length : candidates.length}건)
+            {editedOnly.length > 0
+              ? `수정 오답(.json) 로컬 저장 (${editedOnly.length}건)`
+              : `저신뢰도 후보(.json) 로컬 저장 (${candidates.length}건)`}
           </button>
           <button
             type="button"
