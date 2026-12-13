@@ -12,10 +12,10 @@
 set -euo pipefail
 
 PROJECT_ID="${1:?Usage: $0 <GCP_PROJECT_ID> [REGION] [REPO_NAME] [SERVICE_NAME] [ALLOWED_ORIGINS]}"
-REGION="${2:-asia-northeast3}"
+REGION="${2:-asia-east1}"
 REPO_NAME="${3:-lab-digit-ocr}"
 SERVICE_NAME="${4:-lab-digit-ocr-api}"
-ALLOWED_ORIGINS="${5:-https://*.pages.dev,http://localhost:5173}"
+ALLOWED_ORIGINS="${5:-https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -55,7 +55,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --memory=1Gi \
   --concurrency=10 \
   --timeout=60 \
-  --set-env-vars="CONFIDENCE_THRESHOLD=0.95,MAX_UPLOAD_MB=10,ALLOWED_ORIGINS=${ALLOWED_ORIGINS}"
+  --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@ALLOWED_ORIGINS=${ALLOWED_ORIGINS}"
 
 echo "[OK] Cloud Run deployment complete."
 gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)'

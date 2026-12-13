@@ -5,7 +5,8 @@
       "type": "Delete"
     },
     "condition": {
-      "olderThan": "0s"
+      "tagState": "ANY",
+      "olderThan": "60s"
     }
   },
   {

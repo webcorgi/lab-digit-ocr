@@ -41,8 +41,17 @@ interface AppState {
   lastFeedback: FeedbackBatchResponse | null;
 }
 
+function resolveInitialApiUrl(): string {
+  const saved = localStorage.getItem("lab_ocr_api_url");
+  const isRemoteHost = location.hostname !== "localhost" && location.hostname !== "127.0.0.1";
+  if (saved && !(isRemoteHost && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(saved))) {
+    return saved;
+  }
+  return getDefaultApiBaseUrl();
+}
+
 const state: AppState = {
-  apiBaseUrl: localStorage.getItem("lab_ocr_api_url") || getDefaultApiBaseUrl(),
+  apiBaseUrl: resolveInitialApiUrl(),
   health: null,
   healthError: null,
   selectedFile: null,

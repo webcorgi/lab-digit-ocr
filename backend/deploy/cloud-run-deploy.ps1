@@ -7,10 +7,10 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$ProjectId,
-    [string]$Region = "asia-northeast3",
+    [string]$Region = "asia-east1",
     [string]$RepoName = "lab-digit-ocr",
     [string]$ServiceName = "lab-digit-ocr-api",
-    [string]$AllowedOrigins = "https://*.pages.dev,http://localhost:5173"
+    [string]$AllowedOrigins = "https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173"
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +52,7 @@ gcloud run deploy $ServiceName `
     --memory=1Gi `
     --concurrency=10 `
     --timeout=60 `
-    --set-env-vars="CONFIDENCE_THRESHOLD=0.95,MAX_UPLOAD_MB=10,ALLOWED_ORIGINS=$AllowedOrigins"
+    --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@ALLOWED_ORIGINS=$AllowedOrigins"
 if ($LASTEXITCODE -ne 0) { throw "Cloud Run deploy failed." }
 
 $ServiceUrl = gcloud run services describe $ServiceName --project=$ProjectId --region=$Region --format="value(status.url)"

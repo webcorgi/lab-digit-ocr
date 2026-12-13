@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: "GCP Region"
-        default: "asia-northeast3"
+        description: "GCP Region (Tier 1 Free Tier recommended)"
+        default: "asia-east1"
       service_name:
         description: "Cloud Run Service Name"
         default: "lab-digit-ocr-api"

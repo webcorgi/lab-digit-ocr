@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PROJECT_ID="${1:?Usage: $0 <GCP_PROJECT_ID> [REGION] [REPO_NAME]}"
-REGION="${2:-asia-northeast3}"
+REGION="${2:-asia-east1}"
 REPO_NAME="${3:-lab-digit-ocr}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

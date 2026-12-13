@@ -6,7 +6,9 @@ import type {
   RecognitionResponse,
 } from "./types";
 
-const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
+const DEFAULT_API_BASE = (
+  import.meta.env.VITE_API_BASE_URL || "https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app"
+).replace(/\/+$/, "");
 
 export function getDefaultApiBaseUrl(): string {
   return DEFAULT_API_BASE;

@@ -4,6 +4,13 @@
 
 ---
 
+## 라이브 프로덕션 주소 (월 유지비 0원)
+
+* **웹서비스 (Cloudflare Pages)**: https://lab-digit-ocr.pages.dev
+* **ONNX 추론 API (Google Cloud Run, `asia-east1` Tier 1)**: https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app (`/health`, `/docs`)
+
+---
+
 ## 핵심 아키텍처 원칙 (월 유지비 0원)
 
 | 구분 | 구성 요소 | 무료 유지 제약 준수 |
