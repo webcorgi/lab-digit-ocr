@@ -17,6 +17,7 @@ import "./styles.css";
 
 const ALLOWED_REGEX = /^[0-9.,-]*$/;
 const LOCAL_BANK_KEY = "lab_ocr_learning_bank_v1";
+const LAYOUT_PREFS_KEY = "lab_ocr_layout_prefs_v2";
 
 interface SampleSheetSpec {
   name: string;
@@ -79,6 +80,15 @@ interface BatchItem {
   selectedCellId: string | null;
 }
 
+interface LayoutPrefs {
+  headerOpen: boolean;
+  leftOpen: boolean;
+  rightOpen: boolean;
+  topPanePct: number;
+  imageZoomPct: number;
+  imageFitMode: "width" | "contain";
+}
+
 interface AppState {
   apiBaseUrl: string;
   health: HealthResponse | null;
@@ -94,6 +104,7 @@ interface AppState {
   onlyReviewFocus: boolean;
   toast: { type: "ok" | "err"; text: string } | null;
   learningBank: SavedCorrection[];
+  layout: LayoutPrefs;
 }
 
 let itemSeq = 1;
@@ -126,6 +137,46 @@ function persistLearningBank(items: SavedCorrection[]): void {
   }
 }
 
+function loadLayoutPrefs(): LayoutPrefs {
+  const defaults: LayoutPrefs = {
+    headerOpen: true,
+    leftOpen: window.innerWidth >= 960,
+    rightOpen: window.innerWidth >= 1160,
+    topPanePct: 42,
+    imageZoomPct: 100,
+    imageFitMode: "width",
+  };
+  try {
+    const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    return {
+      headerOpen: typeof parsed.headerOpen === "boolean" ? parsed.headerOpen : defaults.headerOpen,
+      leftOpen: typeof parsed.leftOpen === "boolean" ? parsed.leftOpen : defaults.leftOpen,
+      rightOpen: typeof parsed.rightOpen === "boolean" ? parsed.rightOpen : defaults.rightOpen,
+      topPanePct:
+        typeof parsed.topPanePct === "number"
+          ? Math.max(12, Math.min(82, parsed.topPanePct))
+          : defaults.topPanePct,
+      imageZoomPct:
+        typeof parsed.imageZoomPct === "number"
+          ? Math.max(40, Math.min(240, parsed.imageZoomPct))
+          : defaults.imageZoomPct,
+      imageFitMode: parsed.imageFitMode === "contain" ? "contain" : "width",
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function persistLayoutPrefs(): void {
+  try {
+    localStorage.setItem(LAYOUT_PREFS_KEY, JSON.stringify(state.layout));
+  } catch {
+    // ignore storage quota overflow
+  }
+}
+
 const state: AppState = {
   apiBaseUrl: resolveInitialApiUrl(),
   health: null,
@@ -141,6 +192,7 @@ const state: AppState = {
   onlyReviewFocus: false,
   toast: null,
   learningBank: loadLearningBank(),
+  layout: loadLayoutPrefs(),
 };
 
 function getActiveItem(): BatchItem | null {
@@ -170,6 +222,59 @@ function setToast(type: "ok" | "err", text: string): void {
   render();
 }
 
+function applyLayoutClasses(): void {
+  const shell = document.getElementById("app-shell");
+  if (shell) {
+    shell.classList.toggle("is-header-collapsed", !state.layout.headerOpen);
+    shell.classList.toggle("is-left-collapsed", !state.layout.leftOpen);
+    shell.classList.toggle("is-right-collapsed", !state.layout.rightOpen);
+  }
+  const topPane = document.getElementById("top-image-pane");
+  if (topPane) {
+    topPane.style.height = `${state.layout.topPanePct.toFixed(2)}%`;
+  }
+  const hBtn = document.getElementById("btn-toggle-header");
+  if (hBtn) {
+    hBtn.setAttribute("aria-expanded", String(state.layout.headerOpen));
+    hBtn.title = state.layout.headerOpen ? "헤더 접기" : "헤더 열기";
+  }
+  const hPull = document.getElementById("btn-pull-header");
+  if (hPull) {
+    hPull.setAttribute("aria-expanded", String(state.layout.headerOpen));
+  }
+  const lBtn = document.getElementById("btn-toggle-left");
+  if (lBtn) {
+    lBtn.setAttribute("aria-expanded", String(state.layout.leftOpen));
+    lBtn.title = state.layout.leftOpen ? "왼쪽 도구 사이드바 접기" : "왼쪽 도구 사이드바 열기";
+    lBtn.innerHTML = state.layout.leftOpen ? "◀" : "▶";
+  }
+  const rBtn = document.getElementById("btn-toggle-right");
+  if (rBtn) {
+    rBtn.setAttribute("aria-expanded", String(state.layout.rightOpen));
+    rBtn.title = state.layout.rightOpen ? "오른쪽 인식 결과 접기" : "오른쪽 인식 결과 열기";
+    rBtn.innerHTML = state.layout.rightOpen ? "▶" : "◀";
+  }
+  const stage = document.getElementById("overlay-stage");
+  if (stage) {
+    if (state.layout.imageFitMode === "contain") {
+      stage.classList.add("fit-contain");
+      stage.style.width = "";
+    } else {
+      stage.classList.remove("fit-contain");
+      stage.style.width = `${state.layout.imageZoomPct}%`;
+    }
+  }
+  const zLbl = document.getElementById("zoom-label");
+  if (zLbl) {
+    zLbl.textContent = state.layout.imageFitMode === "contain" ? "전체" : `${state.layout.imageZoomPct}%`;
+  }
+  const fitBtn = document.getElementById("btn-zoom-fit");
+  if (fitBtn) {
+    fitBtn.textContent = state.layout.imageFitMode === "contain" ? "폭맞춤" : "전체맞춤";
+  }
+  persistLayoutPrefs();
+}
+
 function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
   return new Promise((resolve, reject) => {
     const base = document.createElement("canvas");
@@ -183,7 +288,6 @@ function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
     ctx.fillStyle = "#fafaf9";
     ctx.fillRect(0, 0, base.width, base.height);
 
-    // Top metadata banner (title + date)
     ctx.fillStyle = "#0f172a";
     ctx.font = "700 24px 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif";
     ctx.textBaseline = "middle";
@@ -199,7 +303,6 @@ function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
     const cw = (base.width - mx * 2) / cols;
     const ch = (base.height - my - 38) / rows;
 
-    // Header row subtle gray fill
     ctx.fillStyle = "#e5e7eb";
     ctx.fillRect(mx, my, base.width - mx * 2, ch);
 
@@ -414,7 +517,27 @@ function resetAll(): void {
   render();
 }
 
-function selectCell(cellId: string, focusInput = false): void {
+function scrollSelectedBboxIntoView(cellId: string): void {
+  const scroller = document.getElementById("image-scroller");
+  const bbox = document.querySelector<HTMLElement>(`[data-bbox-id="${CSS.escape(cellId)}"]`);
+  if (!scroller || !bbox) return;
+  const sRect = scroller.getBoundingClientRect();
+  const bRect = bbox.getBoundingClientRect();
+  const padY = 24;
+  const padX = 24;
+  if (bRect.top < sRect.top + padY || bRect.bottom > sRect.bottom - padY) {
+    const targetTop =
+      scroller.scrollTop + (bRect.top - sRect.top) - (scroller.clientHeight - bRect.height) / 2;
+    scroller.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+  }
+  if (bRect.left < sRect.left + padX || bRect.right > sRect.right - padX) {
+    const targetLeft =
+      scroller.scrollLeft + (bRect.left - sRect.left) - (scroller.clientWidth - bRect.width) / 2;
+    scroller.scrollTo({ left: Math.max(0, targetLeft), behavior: "smooth" });
+  }
+}
+
+function selectCell(cellId: string, focusInput = false, scrollImage = true): void {
   const active = getActiveItem();
   if (!active) return;
   active.selectedCellId = cellId;
@@ -425,12 +548,16 @@ function selectCell(cellId: string, focusInput = false): void {
     td.classList.toggle("is-selected", td.dataset.cellTd === cellId);
   });
   updateFocusStrip();
+  if (scrollImage) {
+    scrollSelectedBboxIntoView(cellId);
+  }
   if (focusInput) {
     const inp = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       `[data-edit-cell="${CSS.escape(cellId)}"]`
     );
     if (inp) {
       inp.focus();
+      inp.scrollIntoView({ block: "nearest", inline: "nearest" });
       if ("select" in inp) inp.select();
     }
   }
@@ -443,7 +570,7 @@ function jumpToNextReviewCell(): void {
   if (reviewCells.length === 0) return;
   const curIdx = reviewCells.findIndex((c) => c.cell_id === active.selectedCellId);
   const next = reviewCells[(curIdx + 1) % reviewCells.length];
-  selectCell(next.cell_id, true);
+  selectCell(next.cell_id, true, true);
 }
 
 function updateFocusStrip(): void {
@@ -452,7 +579,7 @@ function updateFocusStrip(): void {
   if (!strip || !active) return;
   const sel = active.cells.find((c) => c.cell_id === active.selectedCellId);
   if (!sel) {
-    strip.innerHTML = "";
+    strip.innerHTML = `<div class="empty-hint">표의 셀이나 이미지 칸을 클릭하세요.</div>`;
     return;
   }
   const typeLabel: Record<string, string> = {
@@ -468,17 +595,22 @@ function updateFocusStrip(): void {
     : sel.cell_type === "empty"
       ? "빈 칸"
       : sel.needs_review
-        ? `확인 필요 (${(sel.confidence * 100).toFixed(1)}%)`
+        ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
         : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
   const spanLabel =
-    sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span} 병합)` : "";
+    sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span})` : "";
 
   strip.innerHTML = `
-    <div class="focus-info">
+    <div class="focus-head">
       <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열${spanLabel}</span>
-      <span class="focus-conf">${statusText}</span>
+      <span class="focus-conf ${sel.needs_review && !sel.edited ? "is-warn-txt" : sel.edited ? "is-edit-txt" : ""}">${statusText}</span>
     </div>
-    ${sel.crop_base64 ? `<img src="${sel.crop_base64}" alt="선택 셀 원본" class="crop-thumb" />` : ""}
+    ${sel.crop_base64 ? `<div class="crop-box"><img src="${sel.crop_base64}" alt="선택 셀 원본" class="crop-thumb" /></div>` : ""}
+    <div class="focus-val-row">
+      <span class="focus-val-lbl">현재값</span>
+      <span class="focus-val mono">${esc(sel.text || "(빈 칸)")}</span>
+      ${sel.edited && sel.original_text ? `<span class="focus-orig mono">원본 ${esc(sel.original_text)}</span>` : ""}
+    </div>
   `;
 }
 
@@ -498,12 +630,14 @@ function updateSummaryChips(): void {
   const edN = active ? active.cells.filter((c) => c.edited).length : 0;
   const totalEdN = getAllEditedEntries().length;
 
-  const lowEl = document.getElementById("stat-low");
-  const edEl = document.getElementById("stat-edited");
+  document.querySelectorAll<HTMLElement>("[data-stat-low]").forEach((el) => {
+    el.textContent = String(lowN);
+  });
+  document.querySelectorAll<HTMLElement>("[data-stat-edited]").forEach((el) => {
+    el.textContent = String(edN);
+  });
   const jumpBtn = document.getElementById("btn-jump-review") as HTMLButtonElement | null;
   const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
-  if (lowEl) lowEl.textContent = String(lowN);
-  if (edEl) edEl.textContent = String(edN);
   if (jumpBtn) {
     jumpBtn.disabled = lowN === 0;
     jumpBtn.textContent = lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨";
@@ -531,17 +665,22 @@ function syncCellVisual(cell: CellResult): void {
     td.classList.toggle("is-warn", warn);
     td.classList.toggle("is-edited", cell.edited);
     td.classList.toggle("is-invalid", invalid);
-    const sub = td.querySelector(".cell-sub");
-    if (sub) {
-      sub.innerHTML = invalid
-        ? `<span class="tag-err">숫자·기호만</span>`
-        : cell.edited
-          ? `<span class="tag-edit">수정됨</span>`
-          : cell.cell_type === "empty" && !cell.text
-            ? ""
-            : warn
-              ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
-              : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
+    td.title = `${cell.row + 1}행 ${cell.col + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${cell.edited ? " (수정됨)" : ""}`;
+    const dot = td.querySelector<HTMLElement>(".cell-flag");
+    if (dot) {
+      if (invalid) {
+        dot.className = "cell-flag flag-err";
+        dot.textContent = "!";
+      } else if (cell.edited) {
+        dot.className = "cell-flag flag-edit";
+        dot.textContent = "";
+      } else if (warn) {
+        dot.className = "cell-flag flag-warn";
+        dot.textContent = `${Math.round(cell.confidence * 100)}`;
+      } else {
+        dot.className = "cell-flag";
+        dot.textContent = "";
+      }
     }
   }
   if (bbox) {
@@ -702,7 +841,13 @@ async function handleSaveCorrections(): Promise<void> {
 function handleExportLearningJson(): void {
   if (!state.learningBank.length) return;
   const blob = new Blob(
-    [JSON.stringify({ exported_at: new Date().toISOString(), count: state.learningBank.length, samples: state.learningBank }, null, 2)],
+    [
+      JSON.stringify(
+        { exported_at: new Date().toISOString(), count: state.learningBank.length, samples: state.learningBank },
+        null,
+        2
+      ),
+    ],
     { type: "application/json" }
   );
   const url = URL.createObjectURL(blob);
@@ -732,15 +877,25 @@ function handleCellKeyNav(e: KeyboardEvent, row: number, col: number): void {
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     nextR = Math.max(0, row - 1);
+  } else if (e.key === "Tab") {
+    e.preventDefault();
+    if (e.shiftKey) {
+      nextC = col - 1 >= 0 ? col - 1 : active.result.cols - 1;
+      if (col === 0 && row > 0) nextR = row - 1;
+    } else {
+      nextC = col + 1 < active.result.cols ? col + 1 : 0;
+      if (col + 1 >= active.result.cols && row + 1 < active.result.rows) nextR = row + 1;
+    }
   } else {
     return;
   }
+
   const target =
     active.cells.find((c) => c.row === nextR && c.col === nextC) ??
     active.cells.find(
       (c) => nextR >= c.row && nextR < c.row + c.row_span && nextC >= c.col && nextC < c.col + c.col_span
     );
-  if (target) selectCell(target.cell_id, true);
+  if (target) selectCell(target.cell_id, true, true);
 }
 
 function renderStatusDot(): string {
@@ -749,59 +904,23 @@ function renderStatusDot(): string {
   return `<span class="status-dot-pill"><span class="dot dot-err"></span>오프라인</span>`;
 }
 
-function renderSettingsDrawer(): string {
-  if (!state.showSettings) return "";
-  return `
-    <div class="settings-drawer">
-      <label class="setting-field">
-        <span>API 서버 주소</span>
-        <input id="api-url" type="url" value="${esc(state.apiBaseUrl)}" />
-      </label>
-      <label class="setting-field">
-        <span>확인 필요 기준 (${Math.round(state.confidenceThreshold * 100)}% 미만 강조)</span>
-        <div class="range-inline">
-          <input id="threshold-range" type="range" min="0.80" max="0.99" step="0.01" value="${state.confidenceThreshold.toFixed(2)}" />
-          <span class="mono">${Math.round(state.confidenceThreshold * 100)}%</span>
-        </div>
-      </label>
-      <div style="display:flex;gap:6px">
-        <button type="button" class="btn btn-primary btn-sm" id="btn-apply-settings">적용</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-settings">닫기</button>
-      </div>
-    </div>
-  `;
-}
-
-function renderUploadHero(): string {
-  return `
-    <div class="upload-hero">
-      <div class="dropzone" id="dropzone" role="button" tabindex="0">
-        <div class="drop-icon" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-        </div>
-        <p class="drop-title">실험지 사진을 올려주세요 (회전 자동 보정)</p>
-        <p class="drop-hint">한글 · 날짜 · 숫자 · 병합 표 그대로 인식 · 여러 장 올리면 시트별로 엑셀 1개에 저장 (최대 50장 · Ctrl+V)</p>
-        <div class="drop-actions">
-          <button type="button" class="btn btn-primary" id="btn-pick-file">사진 선택 (여러 장 가능)</button>
-          <button type="button" class="btn btn-ghost" id="btn-sample-batch">샘플 2장 체험 (회전 포함)</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderQueueBar(): string {
-  const doneCount = state.items.filter((x) => x.status === "done").length;
+function renderLeftSidebar(active: BatchItem | null): string {
+  const doneCount = state.items.filter((x) => x.status === "done" && x.result).length;
   const totalCount = state.items.length;
   const pendingCount = state.items.filter((x) => x.status === "queued" || x.status === "processing").length;
+  const lowN = active?.result ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const edN = active?.result ? active.cells.filter((c) => c.edited).length : 0;
+  const totalEdN = getAllEditedEntries().length;
+  const bankN = state.learningBank.length;
+  const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
+  const rotTag =
+    active?.result && active.result.applied_rotation !== 0
+      ? `<span class="rot-badge">${active.rotationOverride === "auto" ? "자동" : "수동"} ${active.result.applied_rotation}°</span>`
+      : "";
 
-  const pills = state.items
+  const queueItemsHtml = state.items
     .map((item) => {
-      const isAct = item.id === getActiveItem()?.id;
+      const isAct = item.id === active?.id;
       let badgeHtml = "";
       if (item.status === "processing") {
         badgeHtml = `<span class="queue-badge qb-run"><span class="mini-spin"></span></span>`;
@@ -810,14 +929,14 @@ function renderQueueBar(): string {
       } else if (item.status === "error") {
         badgeHtml = `<span class="queue-badge qb-err">오류</span>`;
       } else {
-        const lowN = item.cells.filter((c) => c.needs_review && !c.edited).length;
-        badgeHtml = `<span class="queue-badge ${lowN > 0 ? "qb-warn" : "qb-ok"}" data-qbadge="${esc(item.id)}">${
-          lowN > 0 ? `확인 ${lowN}` : "완료"
+        const lN = item.cells.filter((c) => c.needs_review && !c.edited).length;
+        badgeHtml = `<span class="queue-badge ${lN > 0 ? "qb-warn" : "qb-ok"}" data-qbadge="${esc(item.id)}">${
+          lN > 0 ? `확인 ${lN}` : "완료"
         }</span>`;
       }
       const thumbSrc = item.result?.upright_image_base64 || item.previewUrl;
       return `
-        <div class="queue-item ${isAct ? "active" : ""}" data-select-item="${esc(item.id)}" role="button" tabindex="0">
+        <div class="sb-queue-item ${isAct ? "active" : ""}" data-select-item="${esc(item.id)}" role="button" tabindex="0">
           <img src="${thumbSrc}" alt="" class="queue-thumb" />
           <span class="queue-name" title="${esc(item.sheetTitle)}">${esc(item.sheetTitle)}</span>
           ${badgeHtml}
@@ -826,55 +945,283 @@ function renderQueueBar(): string {
     })
     .join("");
 
-  return `
-    <div class="queue-bar">
-      <div class="queue-strip">${pills}</div>
-      <div class="queue-actions">
-        ${
-          pendingCount > 0
-            ? `<span class="stat-chip mono">${doneCount}/${totalCount} 완료</span>`
-            : `<span class="stat-chip mono">총 ${totalCount}장</span>`
-        }
-        <button type="button" class="btn btn-primary btn-sm" id="btn-add-more">+ 사진 추가</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-all">전체 비우기</button>
+  const settingsHtml = state.showSettings
+    ? `
+      <div class="sb-section sb-settings">
+        <div class="sb-sec-title">API · 판정 설정</div>
+        <label class="setting-field">
+          <span>API 주소</span>
+          <input id="api-url" type="url" value="${esc(state.apiBaseUrl)}" />
+        </label>
+        <label class="setting-field">
+          <span>확인 기준 (<span class="mono" id="threshold-val-lbl">${Math.round(state.confidenceThreshold * 100)}%</span> 미만)</span>
+          <input id="threshold-range" type="range" min="0.80" max="0.99" step="0.01" value="${state.confidenceThreshold.toFixed(2)}" />
+        </label>
+        <div class="sb-btn-row">
+          <button type="button" class="btn btn-primary btn-xs flex-1" id="btn-apply-settings">적용</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-close-settings">닫기</button>
+        </div>
       </div>
-    </div>
+    `
+    : "";
+
+  return `
+    <aside class="sidebar sidebar-left" id="left-sidebar" aria-label="도구 사이드바">
+      <div class="sb-inner">
+        ${settingsHtml}
+
+        <div class="sb-section">
+          <div class="sb-sec-head">
+            <span class="sb-sec-title">사진 목록 ${
+              totalCount > 0
+                ? `<strong class="mono">${pendingCount > 0 ? `${doneCount}/${totalCount}` : `${totalCount}장`}</strong>`
+                : ""
+            }</span>
+            ${totalCount > 0 ? `<button type="button" class="link-btn" id="btn-reset-all">전체 비우기</button>` : ""}
+          </div>
+          <div class="sb-btn-row">
+            <button type="button" class="btn btn-primary btn-xs flex-1" id="btn-add-more">+ 사진 추가</button>
+            ${totalCount === 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-sample-batch-sb">샘플 2장</button>` : ""}
+          </div>
+          ${
+            totalCount > 0
+              ? `<div class="sb-queue-list">${queueItemsHtml}</div>`
+              : `<div class="empty-hint">사진을 올리거나 Ctrl+V로 붙여넣으세요.</div>`
+          }
+        </div>
+
+        ${
+          active?.result
+            ? `
+          <div class="sb-section">
+            <div class="sb-sec-title">빠른 검수</div>
+            <div class="sb-stat-grid">
+              <div class="stat-chip ${lowN > 0 ? "stat-chip-warn" : "stat-chip-ok"}">
+                확인 <strong data-stat-low class="mono">${lowN}</strong>
+              </div>
+              <div class="stat-chip stat-chip-edit">
+                수정 <strong data-stat-edited class="mono">${edN}</strong>
+              </div>
+            </div>
+            <button type="button" class="btn btn-warn-soft btn-xs w-full" id="btn-jump-review" ${lowN === 0 ? "disabled" : ""}>
+              ${lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨"}
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs w-full" id="btn-toggle-focus">
+              ${state.onlyReviewFocus ? "전체 셀 보기" : "확인 셀만 강조"}
+            </button>
+          </div>
+
+          <div class="sb-section">
+            <div class="sb-sec-head">
+              <span class="sb-sec-title">원본 회전 · 보기</span>
+              ${rotTag}
+            </div>
+            <div class="sb-btn-row">
+              <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-rot-ccw" title="왼쪽 90° 회전 후 다시 인식">↺ 90°</button>
+              <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-rot-cw" title="오른쪽 90° 회전 후 다시 인식">↻ 90°</button>
+            </div>
+          </div>
+
+          <div class="sb-section">
+            <div class="sb-sec-title">엑셀 내보내기</div>
+            ${
+              doneCount > 1
+                ? `<button type="button" class="btn btn-success btn-xs w-full" id="btn-export-batch" ${state.exporting ? "disabled" : ""}>
+                     ${state.exporting ? "생성 중..." : `통합 엑셀 다운로드 (${doneCount}시트)`}
+                   </button>
+                   <div class="sb-btn-row">
+                     <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-export-single" ${state.exporting ? "disabled" : ""}>현재 시트만</button>
+                     <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-copy-tsv">표 복사</button>
+                   </div>`
+                : `<button type="button" class="btn btn-success btn-xs w-full" id="btn-export-single" ${state.exporting ? "disabled" : ""}>
+                     ${state.exporting ? "생성 중..." : "엑셀(.xlsx) 다운로드"}
+                   </button>
+                   <button type="button" class="btn btn-ghost btn-xs w-full" id="btn-copy-tsv">표 복사 (Ctrl+V용)</button>`
+            }
+          </div>
+
+          <div class="sb-section">
+            <div class="sb-sec-head">
+              <span class="sb-sec-title">오답 학습 누적</span>
+              <span class="mono sb-micro">${bankN}/100</span>
+            </div>
+            <div class="mini-progress"><div class="mini-progress-fill" style="width:${bankPct}%"></div></div>
+            <button type="button" class="btn btn-primary btn-xs w-full" id="btn-save-learning" ${
+              totalEdN === 0 || state.savingAl ? "disabled" : ""
+            }>${state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`}</button>
+            <div class="sb-btn-row">
+              <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""}>
+                JSON (${bankN})
+              </button>
+              ${bankN > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-clear-learning">비우기</button>` : ""}
+            </div>
+          </div>
+        `
+            : ""
+        }
+      </div>
+    </aside>
   `;
 }
 
-function renderActiveItemBody(item: BatchItem): string {
-  if (item.status === "queued" || item.status === "processing") {
-    return `
-      <div class="loading-card">
-        <div class="spinner"></div>
-        <p class="loading-title">${item.status === "processing" ? "회전 보정 및 표·글자·숫자를 읽고 있습니다..." : "인식 대기 중..."}</p>
-        <p class="loading-sub">${esc(item.file.name)}</p>
-      </div>
-    `;
-  }
+function renderRightSidebar(active: BatchItem | null): string {
+  const res = active?.result ?? null;
+  const lowN = res && active ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const edN = res && active ? active.cells.filter((c) => c.edited).length : 0;
+  const metaLinesHtml =
+    active?.metadataLines
+      .map(
+        (line, idx) =>
+          `<input type="text" class="meta-line-input" data-meta-idx="${idx}" value="${esc(line)}" aria-label="표 상단 정보 ${idx + 1}" />`
+      )
+      .join("") ?? "";
 
-  if (item.status === "error" || !item.result) {
+  const allEdited = getAllEditedEntries();
+
+  return `
+    <aside class="sidebar sidebar-right" id="right-sidebar" aria-label="인식 결과 사이드바">
+      <div class="sb-inner">
+        <div class="sb-section">
+          <div class="sb-sec-title">인식 결과 요약</div>
+          ${
+            res && active
+              ? `
+            <div class="res-metrics">
+              <div class="metric-box">
+                <span class="metric-lbl">평균 신뢰도</span>
+                <strong class="metric-val mono">${(res.average_confidence * 100).toFixed(1)}%</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-lbl">소요 시간</span>
+                <strong class="metric-val mono">${(res.inference_ms / 1000).toFixed(1)}초</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-lbl">표 크기</span>
+                <strong class="metric-val mono">${res.rows}×${res.cols}</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-lbl">확인 / 수정</span>
+                <strong class="metric-val mono"><span data-stat-low>${lowN}</span> / <span data-stat-edited>${edN}</span></strong>
+              </div>
+            </div>
+          `
+              : `<div class="empty-hint">이미지를 인식하면 결과 요약과 셀 확대 크롭이 표시됩니다.</div>`
+          }
+        </div>
+
+        ${
+          res && active
+            ? `
+          <div class="sb-section">
+            <div class="sb-sec-title">선택 셀 확대</div>
+            <div id="focus-strip" class="focus-card"></div>
+          </div>
+
+          <div class="sb-section">
+            <div class="sb-sec-head">
+              <span class="sb-sec-title">시트 · 표 정보</span>
+              ${res.detected_date ? `<span class="date-chip mono">${esc(res.detected_date)}</span>` : ""}
+            </div>
+            <label class="setting-field">
+              <span>엑셀 시트명</span>
+              <input type="text" id="sheet-title-input" class="sheet-title-input" maxlength="31" value="${esc(active.sheetTitle)}" />
+            </label>
+            ${
+              metaLinesHtml
+                ? `<div class="meta-stack"><span class="meta-sub-lbl">상단 추출 정보</span>${metaLinesHtml}</div>`
+                : ""
+            }
+          </div>
+
+          ${
+            allEdited.length > 0
+              ? `
+            <div class="sb-section">
+              <div class="sb-sec-title">최근 수정 (${allEdited.length}건)</div>
+              <div class="al-chips">
+                ${allEdited
+                  .slice(-6)
+                  .reverse()
+                  .map(
+                    ({ cell }) => `
+                  <div class="al-chip">
+                    <span class="mono">${cell.row + 1}행${cell.col + 1}열</span>
+                    <span class="mono"><span class="strike">${esc(cell.original_text || "")}</span> → <strong>${esc(cell.text)}</strong></span>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+              : ""
+          }
+
+          <div class="sb-section sb-legend">
+            <div><span class="lg-dot lg-warn"></span> 노란 칸 = 확인 필요</div>
+            <div><span class="lg-dot lg-edit"></span> 파란 칸 = 수정됨</div>
+            <div class="mono" style="margin-top:4px;color:var(--muted)">Enter·↑↓·Tab 셀 이동</div>
+          </div>
+        `
+            : ""
+        }
+      </div>
+    </aside>
+  `;
+}
+
+function renderCenterStage(active: BatchItem | null): string {
+  if (!active) {
     return `
-      <div class="loading-card">
-        <p class="loading-title" style="color:var(--err-text)">인식에 실패했습니다</p>
-        <p class="loading-sub">${esc(item.error || "알 수 없는 오류")}</p>
-        <div style="margin-top:16px">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-retry-item">다시 인식</button>
+      <div class="center-empty">
+        <div class="dropzone" id="dropzone" role="button" tabindex="0">
+          <div class="drop-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <p class="drop-title">실험지 사진을 올려주세요 (회전 자동 보정)</p>
+          <p class="drop-hint">위쪽 원본 이미지와 아래쪽 숫자 수정 표를 한 화면에서 보며 바로 수정할 수 있습니다 (최대 50장 · Ctrl+V)</p>
+          <div class="drop-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pick-file">사진 선택 (여러 장 가능)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sample-batch">샘플 2장 체험</button>
+          </div>
         </div>
       </div>
     `;
   }
 
-  const res = item.result;
+  if (active.status === "queued" || active.status === "processing") {
+    return `
+      <div class="center-empty">
+        <div class="loading-card">
+          <div class="spinner"></div>
+          <p class="loading-title">${active.status === "processing" ? "회전 보정 및 표·글자·숫자를 읽고 있습니다..." : "인식 대기 중..."}</p>
+          <p class="loading-sub">${esc(active.file.name)}</p>
+        </div>
+      </div>
+    `;
+  }
+
+  if (active.status === "error" || !active.result) {
+    return `
+      <div class="center-empty">
+        <div class="loading-card">
+          <p class="loading-title" style="color:var(--err-text)">인식에 실패했습니다</p>
+          <p class="loading-sub">${esc(active.error || "알 수 없는 오류")}</p>
+          <div style="margin-top:12px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-retry-item">다시 인식</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const res = active.result;
   const map = new Map<string, CellResult>();
-  for (const c of item.cells) map.set(`${c.row}:${c.col}`, c);
+  for (const c of active.cells) map.set(`${c.row}:${c.col}`, c);
 
-  const lowN = item.cells.filter((c) => c.needs_review && !c.edited).length;
-  const edN = item.cells.filter((c) => c.edited).length;
-  const doneCount = state.items.filter((x) => x.status === "done" && x.result).length;
-  const totalEdN = getAllEditedEntries().length;
-
-  const boxes = item.cells
+  const boxes = active.cells
     .map((c) => {
       const [x1, y1, x2, y2] = c.bbox;
       const left = (x1 / res.image_width) * 100;
@@ -892,7 +1239,7 @@ function renderActiveItemBody(item: BatchItem): string {
               : c.needs_review
                 ? "box-warn"
                 : "",
-        item.selectedCellId === c.cell_id ? "box-selected" : "",
+        active.selectedCellId === c.cell_id ? "box-selected" : "",
       ]
         .filter(Boolean)
         .join(" ");
@@ -902,16 +1249,16 @@ function renderActiveItemBody(item: BatchItem): string {
     })
     .join("");
 
-  // Render true rowspan/colspan merged HTML table using occupancy matrix
+  // Ultra-compact spreadsheet table with true rowspan/colspan merges
   const covered = new Set<string>();
-  const hdrs = Array.from({ length: res.cols }, (_, c) => `<th>${c + 1}열</th>`).join("");
+  const hdrs = Array.from({ length: res.cols }, (_, c) => `<th>${c + 1}</th>`).join("");
   const rowsHtml = Array.from({ length: res.rows }, (_, r) => {
     const tds: string[] = [];
     for (let c = 0; c < res.cols; c++) {
       if (covered.has(`${r}:${c}`)) continue;
       const cell = map.get(`${r}:${c}`);
       if (!cell) {
-        tds.push(`<td class="cell-empty">—</td>`);
+        tds.push(`<td class="cell-empty"></td>`);
         continue;
       }
       const rSpan = Math.max(1, cell.row_span ?? 1);
@@ -938,24 +1285,22 @@ function renderActiveItemBody(item: BatchItem): string {
         warn ? "is-warn" : "",
         cell.edited ? "is-edited" : "",
         inv ? "is-invalid" : "",
-        item.selectedCellId === cell.cell_id ? "is-selected" : "",
+        active.selectedCellId === cell.cell_id ? "is-selected" : "",
         dim ? "is-dimmed" : "",
       ]
         .filter(Boolean)
         .join(" ");
 
-      const sub = inv
-        ? `<span class="tag-err">숫자·기호만</span>`
+      const flagHtml = inv
+        ? `<span class="cell-flag flag-err">!</span>`
         : cell.edited
-          ? `<span class="tag-edit">수정됨</span>`
-          : isEmpty && !cell.text
-            ? ""
-            : warn
-              ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
-              : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
+          ? `<span class="cell-flag flag-edit"></span>`
+          : warn
+            ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
+            : `<span class="cell-flag"></span>`;
 
       const spanAttr = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ""}${cSpan > 1 ? ` colspan="${cSpan}"` : ""}`;
-      const useTextarea = cell.text.includes("\n") || cSpan >= 3;
+      const useTextarea = cell.text.includes("\n");
       const inputCls = isNum
         ? "cell-input mono"
         : isMeta || cSpan >= 3
@@ -963,144 +1308,58 @@ function renderActiveItemBody(item: BatchItem): string {
           : "cell-input is-text-align";
 
       const editorHtml = useTextarea
-        ? `<textarea class="cell-textarea" rows="${Math.min(4, Math.max(2, cell.text.split("\n").length))}"
+        ? `<textarea class="cell-textarea" rows="${Math.min(2, Math.max(1, cell.text.split("\n").length))}"
             data-edit-cell="${esc(cell.cell_id)}" data-row="${r}" data-col="${c}"
             aria-label="${r + 1}행 ${c + 1}열">${esc(cell.text)}</textarea>`
         : `<input type="text" class="${inputCls}" data-edit-cell="${esc(cell.cell_id)}"
             data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />`;
 
-      tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}">${editorHtml}<div class="cell-sub">${sub}</div></td>`);
+      const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${cell.edited ? " (수정됨)" : ""}`;
+      tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
     }
     return `<tr><th class="row-hdr">${r + 1}</th>${tds.join("")}</tr>`;
   }).join("");
 
-  const allEdited = getAllEditedEntries();
-  const bankN = state.learningBank.length;
-  const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
-  const stageImgSrc = res.upright_image_base64 || item.previewUrl;
-  const rotTag =
-    res.applied_rotation !== 0
-      ? `<span class="rot-badge">${item.rotationOverride === "auto" ? "자동" : "수동"} ${res.applied_rotation}° 보정</span>`
-      : "";
-
-  const metaLinesHtml = item.metadataLines
-    .map(
-      (line, idx) =>
-        `<input type="text" class="meta-line-input" data-meta-idx="${idx}" value="${esc(line)}" aria-label="표 상단 정보 ${idx + 1}" />`
-    )
-    .join("");
+  const stageImgSrc = res.upright_image_base64 || active.previewUrl;
+  const stageStyle = state.layout.imageFitMode === "contain" ? "" : `width:${state.layout.imageZoomPct}%`;
 
   return `
-    <div class="action-bar">
-      <div class="action-left">
-        <span class="stat-chip mono">${res.rows}×${res.cols} (${item.cells.length}칸)</span>
-        <span class="stat-chip ${lowN > 0 ? "stat-chip-warn" : "stat-chip-ok"}">
-          확인 필요 <strong id="stat-low" class="mono">${lowN}</strong>
-        </span>
-        <span class="stat-chip stat-chip-edit">
-          수정 <strong id="stat-edited" class="mono">${edN}</strong>
-        </span>
-        <button type="button" class="btn btn-warn-soft btn-sm" id="btn-jump-review" ${lowN === 0 ? "disabled" : ""}>
-          ${lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨"}
-        </button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-focus">
-          ${state.onlyReviewFocus ? "전체 보기" : "확인 셀만 보기"}
-        </button>
-      </div>
-      <div class="action-right">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-tsv">표 복사</button>
-        ${
-          doneCount > 1
-            ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>현재 시트만</button>
-               <button type="button" class="btn btn-success btn-sm" id="btn-export-batch" ${state.exporting ? "disabled" : ""}>
-                 ${state.exporting ? "생성 중..." : `통합 엑셀(.xlsx) 다운로드 (${doneCount}시트)`}
-               </button>`
-            : `<button type="button" class="btn btn-success btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>
-                 ${state.exporting ? "생성 중..." : "엑셀(.xlsx) 다운로드"}
-               </button>`
-        }
-      </div>
-    </div>
-
-    <div class="workspace">
-      <section class="panel">
-        <div class="panel-head">
-          <span>원본 이미지</span>
-          <div class="panel-head-tools">
-            ${rotTag}
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-rot-ccw" title="왼쪽 90° 회전 후 다시 인식">↺ 90°</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-rot-cw" title="오른쪽 90° 회전 후 다시 인식">↻ 90°</button>
-          </div>
+    <div class="split-workspace" id="split-workspace">
+      <section class="top-image-pane" id="top-image-pane" style="height:${state.layout.topPanePct.toFixed(2)}%">
+        <div class="img-floating-tools">
+          <button type="button" class="micro-tool-btn" id="btn-zoom-out" title="이미지 축소">−</button>
+          <span class="micro-tool-lbl mono" id="zoom-label">${state.layout.imageFitMode === "contain" ? "전체" : `${state.layout.imageZoomPct}%`}</span>
+          <button type="button" class="micro-tool-btn" id="btn-zoom-in" title="이미지 확대">+</button>
+          <button type="button" class="micro-tool-btn" id="btn-zoom-fit" title="화면 맞춤 전환">${state.layout.imageFitMode === "contain" ? "폭맞춤" : "전체맞춤"}</button>
         </div>
-        <div class="panel-body">
-          <div class="overlay-stage">
-            <img src="${stageImgSrc}" alt="보정된 원본 이미지" class="overlay-img" />
+        <div class="image-scroller" id="image-scroller">
+          <div class="overlay-stage ${state.layout.imageFitMode === "contain" ? "fit-contain" : ""}" id="overlay-stage" style="${stageStyle}">
+            <img src="${stageImgSrc}" alt="보정된 원본 이미지" class="overlay-img" draggable="false" />
             <div class="overlay-boxes">${boxes}</div>
           </div>
         </div>
       </section>
 
-      <section class="panel">
-        <div class="panel-head">
-          <span>인식 결과 (클릭해 바로 수정)</span>
-          <span class="mono" style="font-size:0.75rem;color:var(--muted)">평균 ${(res.average_confidence * 100).toFixed(1)}% · ${(res.inference_ms / 1000).toFixed(1)}초</span>
-        </div>
-        <div class="panel-body">
-          <div class="meta-strip">
-            <div class="meta-row">
-              <span class="meta-label">엑셀 시트명</span>
-              <input type="text" id="sheet-title-input" class="sheet-title-input" maxlength="31" value="${esc(item.sheetTitle)}" />
-              ${res.detected_date ? `<span class="date-chip mono">날짜 ${esc(res.detected_date)}</span>` : ""}
-            </div>
-            ${metaLinesHtml}
-          </div>
-          <div id="focus-strip" class="focus-strip"></div>
-          <div class="table-wrap">
-            <table class="sheet-table">
-              <thead><tr><th class="row-hdr"></th>${hdrs}</tr></thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
-          </div>
-          <div class="kbd-hint">
-            <span>Enter · ↑↓ 셀 이동</span>
-            <span>노란 칸 = 확인 필요 · 파란 칸 = 수정됨 · 병합 표 그대로 엑셀 저장</span>
-          </div>
+      <div
+        class="split-handle"
+        id="split-handle"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="상단 원본 이미지 높이 드래그 조절 (더블클릭 초기화)"
+        title="드래그하여 원본 이미지 / 표 높이 조절 (더블클릭 시 초기화)"
+      >
+        <div class="split-grip"></div>
+      </div>
+
+      <section class="bottom-table-pane" id="bottom-table-pane">
+        <div class="table-wrap">
+          <table class="sheet-table">
+            <thead><tr><th class="row-hdr">#</th>${hdrs}</tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
         </div>
       </section>
     </div>
-
-    <section class="learning-bar">
-      <div class="learning-top">
-        <div class="learning-meta">
-          <strong>오답 학습 누적</strong>
-          <div class="mini-progress"><div class="mini-progress-fill" style="width:${bankPct}%"></div></div>
-          <span class="mono">${bankN} / 100건</span>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-save-learning" ${
-            totalEdN === 0 || state.savingAl ? "disabled" : ""
-          }>${state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`}</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""}>
-            학습 JSON 받기 (${bankN})
-          </button>
-          ${bankN > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-learning">비우기</button>` : ""}
-        </div>
-      </div>
-      ${
-        allEdited.length > 0
-          ? `<div class="al-chips">${allEdited
-              .slice(0, 8)
-              .map(
-                ({ cell }) => `
-              <span class="al-chip">
-                ${cell.crop_base64 ? `<img src="${cell.crop_base64}" alt="" />` : ""}
-                <span class="mono"><span class="strike">${esc(cell.original_text || "")}</span> → <strong>${esc(cell.text)}</strong></span>
-              </span>`
-              )
-              .join("")}</div>`
-          : ""
-      }
-    </section>
   `;
 }
 
@@ -1109,56 +1368,140 @@ function render(): void {
   if (!root) return;
 
   const active = getActiveItem();
+  const shellCls = [
+    "app-shell",
+    !state.layout.headerOpen ? "is-header-collapsed" : "",
+    !state.layout.leftOpen ? "is-left-collapsed" : "",
+    !state.layout.rightOpen ? "is-right-collapsed" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   root.innerHTML = `
     <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
-    <header class="header">
-      <div class="header-inner">
-        <div class="brand">
-          <div class="brand-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
-              <rect x="3" y="3" width="18" height="18" rx="3"/>
-              <line x1="3" y1="9" x2="21" y2="9"/>
-              <line x1="3" y1="15" x2="21" y2="15"/>
-              <line x1="10" y1="3" x2="10" y2="21"/>
-            </svg>
+    <div class="${shellCls}" id="app-shell">
+      <header class="header" id="app-header">
+        <div class="header-inner">
+          <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                <rect x="3" y="3" width="18" height="18" rx="3"/>
+                <line x1="3" y1="9" x2="21" y2="9"/>
+                <line x1="3" y1="15" x2="21" y2="15"/>
+                <line x1="10" y1="3" x2="10" y2="21"/>
+              </svg>
+            </div>
+            <h1 class="brand-title">실험지 표 → 엑셀</h1>
           </div>
-          <h1 class="brand-title">실험지 표 → 엑셀</h1>
-        </div>
 
-        <div class="header-right">
-          <div class="segmented" role="group" aria-label="인식 모드">
-            <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표 (글자·숫자)</button>
-            <button type="button" class="seg-btn ${state.mode === "digits_only" ? "active" : ""}" data-mode="digits_only">숫자만</button>
-            <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
+          <div class="header-right">
+            <div class="segmented" role="group" aria-label="인식 모드">
+              <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표 (글자·숫자)</button>
+              <button type="button" class="seg-btn ${state.mode === "digits_only" ? "active" : ""}" data-mode="digits_only">숫자만</button>
+              <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
+            </div>
+            ${renderStatusDot()}
+            <button type="button" class="btn btn-icon-xs" id="btn-settings" title="API 및 판정 기준 설정" aria-label="설정">⚙</button>
+            <button type="button" class="btn btn-icon-xs" id="btn-toggle-header" title="헤더 접기" aria-label="헤더 접기" aria-expanded="${state.layout.headerOpen}">▲</button>
           </div>
-          ${renderStatusDot()}
-          <button type="button" class="btn btn-icon" id="btn-settings" title="설정" aria-label="설정">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="3"/>
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-            </svg>
-          </button>
         </div>
-      </div>
-    </header>
+      </header>
 
-    <main class="main" id="drop-surface">
-      ${renderSettingsDrawer()}
+      <button type="button" class="header-pull-tab" id="btn-pull-header" title="헤더 열기" aria-label="헤더 열기" aria-expanded="${state.layout.headerOpen}">
+        ▼ 헤더
+      </button>
+
       ${
         state.toast
-          ? `<div class="toast ${state.toast.type === "ok" ? "toast-ok" : "toast-err"}">
+          ? `<div class="toast-floating ${state.toast.type === "ok" ? "toast-ok" : "toast-err"}">
               <span>${esc(state.toast.text)}</span>
-              <button type="button" class="btn btn-sm" style="background:transparent;color:inherit;padding:2px 6px" id="btn-dismiss-toast">✕</button>
+              <button type="button" class="toast-close" id="btn-dismiss-toast" aria-label="닫기">✕</button>
             </div>`
           : ""
       }
-      ${active ? `${renderQueueBar()}${renderActiveItemBody(active)}` : renderUploadHero()}
-    </main>
+
+      <div class="body-frame" id="drop-surface">
+        ${renderLeftSidebar(active)}
+
+        <main class="center-column">
+          <button
+            type="button"
+            class="edge-tab edge-tab-left"
+            id="btn-toggle-left"
+            title="${state.layout.leftOpen ? "왼쪽 도구 사이드바 접기" : "왼쪽 도구 사이드바 열기"}"
+            aria-label="왼쪽 사이드바 토글"
+            aria-expanded="${state.layout.leftOpen}"
+          >${state.layout.leftOpen ? "◀" : "▶"}</button>
+
+          ${renderCenterStage(active)}
+
+          <button
+            type="button"
+            class="edge-tab edge-tab-right"
+            id="btn-toggle-right"
+            title="${state.layout.rightOpen ? "오른쪽 인식 결과 접기" : "오른쪽 인식 결과 열기"}"
+            aria-label="오른쪽 인식 결과 사이드바 토글"
+            aria-expanded="${state.layout.rightOpen}"
+          >${state.layout.rightOpen ? "▶" : "◀"}</button>
+        </main>
+
+        ${renderRightSidebar(active)}
+      </div>
+    </div>
   `;
 
   if (active?.result) updateFocusStrip();
   bindEvents();
+}
+
+function bindSplitResizer(): void {
+  const handle = document.getElementById("split-handle");
+  const workspace = document.getElementById("split-workspace");
+  const topPane = document.getElementById("top-image-pane");
+  if (!handle || !workspace || !topPane) return;
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("is-dragging");
+    document.body.classList.add("is-resizing-v");
+
+    const wsRect = workspace.getBoundingClientRect();
+    const minPx = 88;
+    const maxPx = Math.max(minPx + 40, wsRect.height - 110);
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const relY = Math.max(minPx, Math.min(maxPx, ev.clientY - wsRect.top));
+      const pct = (relY / wsRect.height) * 100;
+      state.layout.topPanePct = Math.max(12, Math.min(82, pct));
+      topPane.style.height = `${state.layout.topPanePct.toFixed(2)}%`;
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      try {
+        handle.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore if already released
+      }
+      handle.classList.remove("is-dragging");
+      document.body.classList.remove("is-resizing-v");
+      handle.removeEventListener("pointermove", onPointerMove);
+      handle.removeEventListener("pointerup", onPointerUp);
+      handle.removeEventListener("pointercancel", onPointerUp);
+      persistLayoutPrefs();
+    };
+
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", onPointerUp);
+    handle.addEventListener("pointercancel", onPointerUp);
+  };
+
+  handle.addEventListener("pointerdown", onPointerDown);
+  handle.addEventListener("dblclick", () => {
+    state.layout.topPanePct = 42;
+    applyLayoutClasses();
+  });
 }
 
 function bindEvents(): void {
@@ -1170,8 +1513,49 @@ function bindEvents(): void {
     }
   });
 
+  // Collapsible Header / Left Sidebar / Right Sidebar (instant CSS class toggle — zero DOM re-render!)
+  document.getElementById("btn-toggle-header")?.addEventListener("click", () => {
+    state.layout.headerOpen = !state.layout.headerOpen;
+    applyLayoutClasses();
+  });
+  document.getElementById("btn-pull-header")?.addEventListener("click", () => {
+    state.layout.headerOpen = true;
+    applyLayoutClasses();
+  });
+  document.getElementById("btn-toggle-left")?.addEventListener("click", () => {
+    state.layout.leftOpen = !state.layout.leftOpen;
+    applyLayoutClasses();
+  });
+  document.getElementById("btn-toggle-right")?.addEventListener("click", () => {
+    state.layout.rightOpen = !state.layout.rightOpen;
+    applyLayoutClasses();
+  });
+
+  // Image zoom / fit controls
+  document.getElementById("btn-zoom-in")?.addEventListener("click", () => {
+    state.layout.imageFitMode = "width";
+    state.layout.imageZoomPct = Math.min(240, state.layout.imageZoomPct + 20);
+    applyLayoutClasses();
+  });
+  document.getElementById("btn-zoom-out")?.addEventListener("click", () => {
+    state.layout.imageFitMode = "width";
+    state.layout.imageZoomPct = Math.max(40, state.layout.imageZoomPct - 20);
+    applyLayoutClasses();
+  });
+  document.getElementById("btn-zoom-fit")?.addEventListener("click", () => {
+    state.layout.imageFitMode = state.layout.imageFitMode === "contain" ? "width" : "contain";
+    if (state.layout.imageFitMode === "width") state.layout.imageZoomPct = 100;
+    applyLayoutClasses();
+  });
+
+  bindSplitResizer();
+
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = !state.showSettings;
+    if (state.showSettings && !state.layout.leftOpen) {
+      state.layout.leftOpen = true;
+      persistLayoutPrefs();
+    }
     render();
   });
 
@@ -1196,7 +1580,7 @@ function bindEvents(): void {
   document.getElementById("threshold-range")?.addEventListener("input", (e) => {
     const val = parseFloat((e.target as HTMLInputElement).value);
     state.confidenceThreshold = val;
-    const lbl = (e.target as HTMLInputElement).nextElementSibling;
+    const lbl = document.getElementById("threshold-val-lbl");
     if (lbl) lbl.textContent = `${Math.round(val * 100)}%`;
   });
 
@@ -1239,10 +1623,12 @@ function bindEvents(): void {
   document.getElementById("btn-add-more")?.addEventListener("click", () => fileInput?.click());
   document.getElementById("btn-reset-all")?.addEventListener("click", resetAll);
 
-  document.getElementById("btn-sample-batch")?.addEventListener("click", async () => {
+  const runSampleBatch = async () => {
     const files = await Promise.all(SAMPLE_SHEETS.map((s) => buildSampleFile(s)));
     await enqueueFiles(files);
-  });
+  };
+  document.getElementById("btn-sample-batch")?.addEventListener("click", () => void runSampleBatch());
+  document.getElementById("btn-sample-batch-sb")?.addEventListener("click", () => void runSampleBatch());
 
   document.querySelectorAll<HTMLElement>("[data-select-item]").forEach((el) => {
     el.addEventListener("click", (e) => {
@@ -1306,7 +1692,7 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-bbox-id]").forEach((el) => {
     el.addEventListener("click", () => {
       const id = el.dataset.bboxId;
-      if (id) selectCell(id, true);
+      if (id) selectCell(id, true, false);
     });
   });
 
@@ -1314,7 +1700,7 @@ function bindEvents(): void {
     const id = inp.dataset.editCell!;
     const r = Number(inp.dataset.row);
     const c = Number(inp.dataset.col);
-    inp.addEventListener("focus", () => selectCell(id, false));
+    inp.addEventListener("focus", () => selectCell(id, false, true));
     inp.addEventListener("keydown", (e) => handleCellKeyNav(e as KeyboardEvent, r, c));
     inp.addEventListener("input", () => {
       const active = getActiveItem();
