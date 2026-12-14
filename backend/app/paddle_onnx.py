@@ -14,7 +14,7 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-from app.charset import softmax
+from app.charset import ALLOWED_CHAR_SET, softmax
 
 
 def _create_cpu_session(onnx_path: Path) -> ort.InferenceSession:
@@ -171,6 +171,10 @@ class KoreanPPOCRRecognizer:
             vocab.append(" ")
         self.vocab = vocab
 
+        keep_ids = [0] + [i for i, ch in enumerate(self.vocab) if i > 0 and ch in ALLOWED_CHAR_SET]
+        self._numeric_mask = np.zeros(len(self.vocab), dtype=bool)
+        self._numeric_mask[keep_ids] = True
+
     def _preprocess_crop(self, crop: Image.Image) -> tuple[np.ndarray, int] | None:
         rgb = crop.convert("RGB")
         w, h = rgb.size
@@ -185,11 +189,15 @@ class KoreanPPOCRRecognizer:
         x = ((arr[:, :, ::-1] - 0.5) / 0.5).transpose(2, 0, 1)
         return x, tw
 
-    def _decode_logits(self, out: np.ndarray) -> tuple[str, float, list[float]]:
+    def _decode_logits(self, out: np.ndarray, numeric_only: bool = False) -> tuple[str, float, list[float]]:
         if np.min(out) < 0.0 or abs(float(np.sum(out[0])) - 1.0) > 0.05:
             probs = softmax(out, axis=-1)
         else:
             probs = out
+
+        if numeric_only:
+            masked = np.where(self._numeric_mask[None, :], probs, 0.0)
+            probs = masked / (np.sum(masked, axis=-1, keepdims=True) + 1e-12)
 
         ids = np.argmax(probs, axis=-1).tolist()
         scores = np.max(probs, axis=-1).tolist()
@@ -220,19 +228,20 @@ class KoreanPPOCRRecognizer:
         conf = float(np.mean(confs))
         return text, conf, confs
 
-    def recognize(self, crop: Image.Image) -> tuple[str, float, list[float]]:
+    def recognize(self, crop: Image.Image, numeric_only: bool = False) -> tuple[str, float, list[float]]:
         """Recognize single text line crop -> (text, confidence, per_char_confidences)."""
         prep = self._preprocess_crop(crop)
         if prep is None:
             return "", 0.0, []
         x, _ = prep
         out = self.session.run(None, {self.input_name: x[None, :, :, :]})[0][0]
-        return self._decode_logits(out)
+        return self._decode_logits(out, numeric_only=numeric_only)
 
     def recognize_batch(
         self,
         crops: list[Image.Image],
         batch_size: int = 16,
+        numeric_only: bool = False,
     ) -> list[tuple[str, float, list[float]]]:
         """Width-sorted batched CPU inference for dramatically lower latency on large tables."""
         n = len(crops)
@@ -260,15 +269,58 @@ class KoreanPPOCRRecognizer:
             for b_idx, (_, x, tw) in enumerate(chunk):
                 batch_tensor[b_idx, :, :, :tw] = x
                 if tw < pad_w:
-                    # Pad right side with rightmost column mean (clean paper background, not harsh black)
+                    # Pad right side with rightmost column median (clean paper background, not harsh black)
                     edge_val = np.median(x[:, :, max(0, tw - 3) : tw], axis=(1, 2), keepdims=True)
                     batch_tensor[b_idx, :, :, tw:] = edge_val
 
             outs = self.session.run(None, {self.input_name: batch_tensor})[0]
             for b_idx, (orig_idx, _, tw) in enumerate(chunk):
-                # Slice valid timesteps proportional to unpadded width to avoid decoding right padding
+                # Slice valid timesteps proportional to unpadded width (+2 safety margin prevents clipping last digit)
                 total_t = outs.shape[1]
-                valid_t = max(1, min(total_t, int(np.ceil(total_t * (tw / float(pad_w)))) + 1))
-                results[orig_idx] = self._decode_logits(outs[b_idx, :valid_t, :])
+                valid_t = max(1, min(total_t, int(np.ceil(total_t * (tw / float(pad_w)))) + 2))
+                results[orig_idx] = self._decode_logits(outs[b_idx, :valid_t, :], numeric_only=numeric_only)
 
         return results
+
+    def recognize_batch_dual(
+        self,
+        crops: list[Image.Image],
+        batch_size: int = 16,
+    ) -> tuple[list[tuple[str, float, list[float]]], list[tuple[str, float, list[float]]]]:
+        """Run ONNX ONCE and decode both full-vocabulary text AND strict numeric-masked text."""
+        n = len(crops)
+        full_results: list[tuple[str, float, list[float]]] = [("", 0.0, [])] * n
+        num_results: list[tuple[str, float, list[float]]] = [("", 0.0, [])] * n
+        prepared: list[tuple[int, np.ndarray, int]] = []
+        for i, crop in enumerate(crops):
+            prep = self._preprocess_crop(crop)
+            if prep is not None:
+                prepared.append((i, prep[0], prep[1]))
+
+        if not prepared:
+            return full_results, num_results
+
+        prepared.sort(key=lambda item: item[2])
+        th = self.input_height
+
+        for start in range(0, len(prepared), batch_size):
+            chunk = prepared[start : start + batch_size]
+            max_w = max(item[2] for item in chunk)
+            pad_w = max(16, ((max_w + 7) // 8) * 8)
+            batch_tensor = np.zeros((len(chunk), 3, th, pad_w), dtype=np.float32)
+
+            for b_idx, (_, x, tw) in enumerate(chunk):
+                batch_tensor[b_idx, :, :, :tw] = x
+                if tw < pad_w:
+                    edge_val = np.median(x[:, :, max(0, tw - 3) : tw], axis=(1, 2), keepdims=True)
+                    batch_tensor[b_idx, :, :, tw:] = edge_val
+
+            outs = self.session.run(None, {self.input_name: batch_tensor})[0]
+            for b_idx, (orig_idx, _, tw) in enumerate(chunk):
+                total_t = outs.shape[1]
+                valid_t = max(1, min(total_t, int(np.ceil(total_t * (tw / float(pad_w)))) + 2))
+                sliced = outs[b_idx, :valid_t, :]
+                full_results[orig_idx] = self._decode_logits(sliced, numeric_only=False)
+                num_results[orig_idx] = self._decode_logits(sliced, numeric_only=True)
+
+        return full_results, num_results

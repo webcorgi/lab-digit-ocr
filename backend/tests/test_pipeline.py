@@ -187,3 +187,56 @@ def test_keystone_rectification_recovers_perspective_trapezoid_table():
     assert len(regions) == rows * cols
 
 
+def test_deep_border_stripping_whitening_and_ink_detection():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.table_structure import (
+        cell_has_ink,
+        clean_cell_crop,
+        split_two_line_header_crop,
+        strip_cell_border_coords,
+    )
+
+    # 1. Thick 4px borders around a gray-shaded cell with a faint pencil digit
+    cell = Image.new("RGB", (80, 48), (155, 155, 155))
+    dr = ImageDraw.Draw(cell)
+    dr.rectangle([0, 0, 79, 47], outline=(25, 25, 25), width=4)
+    dr.text((34, 16), "0", fill=(95, 95, 95))
+
+    l, t, r, b = strip_cell_border_coords(cell)
+    assert l >= 4 and t >= 4 and r <= 76 and b <= 44
+    assert cell_has_ink(cell) is True
+
+    whitened = clean_cell_crop(cell, whiten=True)
+    arr = np.asarray(whitened.convert("L"))
+    assert float(np.percentile(arr, 90)) >= 225.0  # Gray shading lifted to bright paper
+
+    # 2. Truly blank gray-shaded cell with borders must NOT trigger ink
+    blank = Image.new("RGB", (80, 48), (155, 155, 155))
+    ImageDraw.Draw(blank).rectangle([0, 0, 79, 47], outline=(25, 25, 25), width=4)
+    assert cell_has_ink(blank) is False
+
+    # 3. 2-line stacked header splitter separates top & bottom ink bands cleanly
+    hdr = Image.new("RGB", (80, 52), (240, 240, 240))
+    hdr_d = ImageDraw.Draw(hdr)
+    hdr_d.rectangle([15, 6, 65, 16], fill=(35, 35, 35))
+    hdr_d.rectangle([18, 34, 62, 44], fill=(35, 35, 35))
+    parts = split_two_line_header_crop(hdr)
+    assert len(parts) == 2
+
+
+def test_normalize_numeric_prediction_fixes_ocr_artifacts():
+    from app.inference import normalize_numeric_prediction
+
+    assert normalize_numeric_prediction("13,3") == "13.3"
+    assert normalize_numeric_prediction("1,70") == "1.70"
+    assert normalize_numeric_prediction("1,000.5") == "1,000.5"
+    assert normalize_numeric_prediction("141-") == "141"
+    assert normalize_numeric_prediction("201.") == "201"
+    assert normalize_numeric_prediction("2.22.") == "2.22"
+    assert normalize_numeric_prediction("-12.45") == "-12.45"
+    assert normalize_numeric_prediction("...") == ""
+    assert normalize_numeric_prediction("-") == ""
+
+
+

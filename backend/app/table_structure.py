@@ -584,34 +584,253 @@ def detect_adaptive_table_with_merges(
     return regions, table_bbox, (n_rows, n_cols)
 
 
-def cell_has_ink(crop: Image.Image) -> bool:
-    """Detect genuine ink inside a cell even on gray-shaded backgrounds; reject blank/border-only cells."""
+def strip_cell_border_coords(crop: Image.Image) -> tuple[int, int, int, int]:
+    """Return inner (left, top, right, bottom) after stripping dark table border lines inside outer edges.
+
+    Scale-invariant: removes thick 5-9px printed borders on high-res smartphone photos AND
+    1-2px borders on low-res scans, including borders offset 1-3px inward from minor paper bow,
+    while never eating genuine vertical strokes like '111' (requires >=62-65% full-edge continuity).
+    """
     gray = np.asarray(crop.convert("L"), dtype=np.float32)
     h, w = gray.shape
     if h < 5 or w < 5:
+        return 0, 0, w, h
+
+    iy0, iy1 = max(1, h // 5), min(h - 1, h - max(1, h // 5))
+    ix0, ix1 = max(1, w // 5), min(w - 1, w - max(1, w // 5))
+    interior = gray[iy0:iy1, ix0:ix1] if (iy1 > iy0 and ix1 > ix0) else gray
+    bg = float(np.percentile(interior, 85))
+    dark = (bg - gray) > 17.0
+
+    top, bot, left, right = 0, h, 0, w
+    band_y = max(1, min(int(round(h * 0.22)), 2 if h <= 16 else max(3, int(round(h * 0.20)))))
+    band_x = max(1, min(int(round(w * 0.18)), 2 if w <= 18 else max(3, int(round(w * 0.18)))))
+
+    for r in range(min(band_y, h // 3)):
+        if float(dark[r, :].mean()) >= 0.62:
+            top = r + 1
+    for r in range(h - 1, max(h - 1 - band_y, (2 * h) // 3), -1):
+        if float(dark[r, :].mean()) >= 0.62:
+            bot = r
+    for c in range(min(band_x, w // 3)):
+        if float(dark[top:bot, c].mean()) >= 0.65:
+            left = c + 1
+    for c in range(w - 1, max(w - 1 - band_x, (2 * w) // 3), -1):
+        if float(dark[top:bot, c].mean()) >= 0.65:
+            right = c
+
+    # Ensure at least 1px clearance from table divider on medium/high-res cells
+    if top == 0 and h > 14:
+        top = 1
+    if bot == h and h > 14:
+        bot = h - 1
+    if left == 0 and w > 14:
+        left = 1
+    if right == w and w > 14:
+        right = w - 1
+
+    if (bot - top) < 4 or (right - left) < 4:
+        return 0, 0, w, h
+    return left, top, right, bot
+
+
+def clean_cell_crop(
+    crop: Image.Image,
+    whiten: bool = False,
+    pad_white_frac: float = 0.0,
+    tight_if_sparse: bool = False,
+) -> Image.Image:
+    """Strip printed table borders and optionally normalize gray-shaded paper contrast."""
+    l, t, r, b = strip_cell_border_coords(crop)
+    sub_rgb = crop.convert("RGB").crop((l, t, r, b))
+
+    # On large wide high-res cells where ink occupies a small sub-region, tighten with clean margin
+    # so PARSeq does not hallucinate on huge blank whitespace while keeping dense small cells untouched.
+    if tight_if_sparse and (sub_rgb.width >= 96 or sub_rgb.height >= 48):
+        g = np.asarray(sub_rgb.convert("L"), dtype=np.float32)
+        gh, gw = g.shape
+        bg = float(np.percentile(g, 88))
+        ink = (bg - g) > 20.0
+        ys, xs = np.where(ink)
+        if len(xs) >= 8:
+            span_w = int(xs.max() - xs.min()) + 1
+            span_h = int(ys.max() - ys.min()) + 1
+            if span_w < gw * 0.62 or span_h < gh * 0.58:
+                pad_x = max(6, int(round(span_h * 0.30)))
+                pad_y = max(4, int(round(span_h * 0.22)))
+                ix1 = max(0, int(xs.min()) - pad_x)
+                iy1 = max(0, int(ys.min()) - pad_y)
+                ix2 = min(gw, int(xs.max()) + pad_x + 1)
+                iy2 = min(gh, int(ys.max()) + pad_y + 1)
+                if (ix2 - ix1) >= 12 and (iy2 - iy1) >= 10:
+                    sub_rgb = sub_rgb.crop((ix1, iy1, ix2, iy2))
+
+    if not whiten and pad_white_frac <= 0.0:
+        return sub_rgb
+
+    sub = np.asarray(sub_rgb.convert("L"), dtype=np.float32)
+    sh, sw = sub.shape
+    if whiten:
+        bg_hi = float(np.percentile(sub, 88))
+        flat = sub.ravel()
+        # Use ~3% on compact cells (ignores single-pixel noise) capped at 12th darkest pixel for wide high-res cells
+        k_fg = min(len(flat) - 1, max(2, min(len(flat) // 35, 12)))
+        fg_lo = float(np.partition(flat, k_fg)[k_fg])
+        dyn = bg_hi - fg_lo
+        if dyn >= 12.0:
+            # Gentle linear stretch lifts gray cell shading toward white while keeping soft decimal dots intact
+            stretched = np.clip((sub - fg_lo) / max(24.0, dyn), 0.0, 1.0)
+            sub_u8 = np.clip(16.0 + stretched * 236.0, 0.0, 255.0).astype(np.uint8)
+        else:
+            sub_u8 = np.clip(sub, 0.0, 255.0).astype(np.uint8)
+    else:
+        sub_u8 = np.clip(sub, 0.0, 255.0).astype(np.uint8)
+
+    if pad_white_frac > 0.0:
+        py = max(2, int(round(sh * pad_white_frac * 0.65)))
+        px = max(3, int(round(sh * pad_white_frac)))
+        fill = int(np.percentile(sub_u8, 90))
+        canvas = np.full((sh + 2 * py, sw + 2 * px), fill, dtype=np.uint8)
+        canvas[py : py + sh, px : px + sw] = sub_u8
+        sub_u8 = canvas
+
+    return Image.fromarray(np.stack([sub_u8, sub_u8, sub_u8], axis=-1))
+
+
+def snap_regions_to_local_borders(
+    image: Image.Image,
+    regions: list[TableCellRegion],
+) -> list[TableCellRegion]:
+    """Conservatively snap cell top/bottom borders to follow bowed smartphone paper curves.
+
+    Only moves a horizontal border when the global straight line misses the true border
+    (nominal response < 9.5) and a continuous local grid line across a wide +/-2.5*cw
+    strip is unambiguously stronger (>= 15.0 and >= 1.65x nominal). Flat scans stay untouched.
+    """
+    if len(regions) < 8:
+        return regions
+
+    gray = np.asarray(image.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    h_resp = np.maximum(0.0, box_mean_1d(gray, radius=max(6, h // 50), axis=0) - gray)
+
+    snapped: list[TableCellRegion] = []
+    for reg in regions:
+        x1, y1, x2, y2 = reg.x1, reg.y1, reg.x2, reg.y2
+        cw, ch = x2 - x1, y2 - y1
+        if cw < 6 or ch < 6 or reg.col_span >= 4:
+            snapped.append(reg)
+            continue
+
+        ctx_x1 = max(0, x1 - int(cw * 2.5))
+        ctx_x2 = min(w, x2 + int(cw * 2.5))
+        dy_win = max(2, min(10, int(round(ch * 0.30))))
+
+        def _snap_y(y_nom: int) -> int:
+            lo = max(0, y_nom - dy_win)
+            hi = min(h, y_nom + dy_win + 1)
+            if hi <= lo:
+                return y_nom
+            prof = h_resp[lo:hi, ctx_x1:ctx_x2].mean(axis=1)
+            nom_idx = y_nom - lo
+            nom_val = float(prof[nom_idx]) if 0 <= nom_idx < len(prof) else 0.0
+            if nom_val >= 9.5:
+                return y_nom
+            best_i = int(np.argmax(prof))
+            best_val = float(prof[best_i])
+            if best_val >= 15.0 and best_val >= nom_val * 1.65:
+                return lo + best_i
+            return y_nom
+
+        ny1 = _snap_y(y1)
+        ny2 = _snap_y(y2)
+        if (ny2 - ny1) < max(5, int(ch * 0.65)):
+            ny1, ny2 = y1, y2
+
+        snapped.append(
+            TableCellRegion(
+                row=reg.row,
+                col=reg.col,
+                row_span=reg.row_span,
+                col_span=reg.col_span,
+                x1=x1,
+                y1=ny1,
+                x2=x2,
+                y2=ny2,
+            )
+        )
+    return snapped
+
+
+def split_two_line_header_crop(crop: Image.Image) -> list[Image.Image]:
+    """Split a stacked 2-line header crop (e.g. '과경\\n(mm)') at a clear blank horizontal band."""
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < 18 or w < 10:
+        return [crop]
+    bg = float(np.percentile(gray, 88))
+    dark = (bg - gray) > 16.0
+    row_ink = dark.mean(axis=1)
+    lo, hi = int(h * 0.30), int(h * 0.72)
+    if hi <= lo:
+        return [crop]
+    valley_idx = lo + int(np.argmin(row_ink[lo:hi]))
+    if (
+        row_ink[valley_idx] <= 0.03
+        and float(row_ink[:valley_idx].max()) >= 0.08
+        and float(row_ink[valley_idx + 1 :].max()) >= 0.08
+    ):
+        top_c = crop.crop((0, 0, w, min(h, valley_idx + 2)))
+        bot_c = crop.crop((0, max(0, valley_idx - 1), w, h))
+        if top_c.height >= 6 and bot_c.height >= 6:
+            return [top_c, bot_c]
+    return [crop]
+
+
+def cell_has_ink(crop: Image.Image, is_header: bool = False) -> bool:
+    """Detect genuine ink inside a cell after stripping borders; handles faint pencil & gray shading."""
+    l, t, r, b = strip_cell_border_coords(crop)
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
+    h, w = gray.shape
+    if h < 4 or w < 4:
         return False
 
-    my = max(1, min(3, h // 8))
-    mx = max(1, min(3, w // 10))
-    inner = gray[my : max(my + 2, h - my), mx : max(mx + 2, w - mx)]
+    my = 1 if h >= 8 else 0
+    mx = 1 if w >= 8 else 0
+    inner = gray[my : h - my, mx : w - mx]
     if inner.size < 9:
         return False
 
-    bg = float(np.percentile(inner, 85))
-    delta_thresh = 18.0 if min(h, w) < 22 else 23.0
-    dark = (bg - inner) > delta_thresh
-    ink_ratio = float(dark.mean())
-    if ink_ratio < 0.006 or ink_ratio > 0.88:
+    bg = float(np.percentile(inner, 88))
+    flat = inner.ravel()
+    # Check 5th-darkest pixel (not p02) so a small single digit ('0', '1') inside a wide high-res cell is NEVER skipped
+    k_dark = min(len(flat) - 1, 4 if (is_header or min(h, w) < 20) else 5)
+    dark_ref = float(np.partition(flat, k_dark)[k_dark])
+    if (bg - dark_ref) < (14.5 if is_header else 18.0):
         return False
 
-    if int(dark.sum()) < (4 if min(h, w) < 20 else 6):
+    delta_thresh = 14.5 if (is_header or min(h, w) < 20) else 19.0
+    dark = (bg - inner) > delta_thresh
+    n_dark = int(dark.sum())
+    ink_ratio = float(dark.mean())
+    min_px = 3 if (is_header or min(h, w) < 18) else 5
+    if n_dark < min_px or ink_ratio < 0.0004 or ink_ratio > 0.88:
         return False
+
+    # Require at least 2 adjacent dark pixels (4-neighbor) to reject isolated JPEG salt-and-pepper noise
+    if inner.shape[0] >= 2 and inner.shape[1] >= 2:
+        adj_h = int((dark[:, :-1] & dark[:, 1:]).sum())
+        adj_v = int((dark[:-1, :] & dark[1:, :]).sum())
+        if (adj_h + adj_v) < 2:
+            return False
+
     return True
 
 
 def is_vertical_arrow_only(crop: Image.Image) -> bool:
     """Detect cells containing only a thin vertical ditto/arrow line (e.g., downward arrow in lab logs)."""
-    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    l, t, r, b = strip_cell_border_coords(crop)
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
     h, w = gray.shape
     if h < 8 or w < 8:
         return False

@@ -235,21 +235,13 @@ def cluster_boxes_to_grid(boxes: list[DetectedBox]) -> list[DetectedBox]:
     return assigned
 
 
-def crop_cell_for_recognizer(
-    image: Image.Image,
-    bbox: tuple[int, int, int, int],
+def crop_image_to_recognizer_tensor(
+    crop: Image.Image,
     input_size: tuple[int, int] = (32, 128),
     channels: int = 1,
 ) -> np.ndarray:
-    """Crop cell ROI and preprocess to exact Stage 1 training tensor format (1, C, H, W) in [-1, 1]."""
+    """Convert an already-cropped (and optionally border-stripped/whitened) PIL image to (1, C, H, W) [-1, 1]."""
     h, w = input_size
-    x1, y1, x2, y2 = bbox
-    x1 = max(0, min(x1, image.width - 1))
-    y1 = max(0, min(y1, image.height - 1))
-    x2 = max(x1 + 1, min(x2, image.width))
-    y2 = max(y1 + 1, min(y2, image.height))
-
-    crop = image.crop((x1, y1, x2, y2))
     if channels == 1:
         gray = crop.convert("L")
         orig_w, orig_h = gray.size
@@ -266,11 +258,28 @@ def crop_cell_for_recognizer(
         arr = (arr - 0.5) / 0.5
         return arr[None, None, :, :]
 
-    # RGB path (e.g., PARSeq 3x32x128)
-    rgb = crop.convert("RGB").resize((w, h), Image.Resampling.BILINEAR)
+    # RGB path (e.g., PARSeq 3x32x128 trained with direct resize; BICUBIC preserves faint decimal points)
+    rgb = crop.convert("RGB").resize((w, h), Image.Resampling.BICUBIC)
     arr = np.asarray(rgb, dtype=np.float32) / 255.0
     arr = (arr - 0.5) / 0.5
     return np.transpose(arr, (2, 0, 1))[None, :, :, :]
+
+
+def crop_cell_for_recognizer(
+    image: Image.Image,
+    bbox: tuple[int, int, int, int],
+    input_size: tuple[int, int] = (32, 128),
+    channels: int = 1,
+) -> np.ndarray:
+    """Crop cell ROI and preprocess to exact Stage 1 training tensor format (1, C, H, W) in [-1, 1]."""
+    x1, y1, x2, y2 = bbox
+    x1 = max(0, min(x1, image.width - 1))
+    y1 = max(0, min(y1, image.height - 1))
+    x2 = max(x1 + 1, min(x2, image.width))
+    y2 = max(y1 + 1, min(y2, image.height))
+
+    crop = image.crop((x1, y1, x2, y2))
+    return crop_image_to_recognizer_tensor(crop, input_size=input_size, channels=channels)
 
 
 def encode_crop_base64(
