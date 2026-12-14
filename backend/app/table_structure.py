@@ -408,15 +408,15 @@ def detect_adaptive_table_with_merges(
 
     if len(v_lines_rel) >= 5 and len(h_lines_rel) >= 5:
         med_cw_pre = float(np.median([v_lines_rel[i + 1] - v_lines_rel[i] for i in range(len(v_lines_rel) - 1)]))
-        # Check leftmost strip
+        # Check leftmost strip (use +/-7px band so slight camera roll never drops a real narrow 'Sr.' column)
         while len(v_lines_rel) >= 5 and (v_lines_rel[1] - v_lines_rel[0]) < max(12.0, med_cw_pre * 0.72):
             x0, x1 = v_lines_rel[0], v_lines_rel[1]
             active_h = 0
             for yh in h_lines_rel[1:-1]:
-                strip = h_mask[max(0, yh - 3) : min(sh, yh + 4), x0 + 1 : max(x0 + 2, x1 - 1)]
-                if strip.size and float(strip.any(axis=0).mean()) >= 0.40:
+                strip = h_mask[max(0, yh - 7) : min(sh, yh + 8), x0 + 1 : max(x0 + 2, x1 - 1)]
+                if strip.size and float(strip.any(axis=0).mean()) >= 0.35:
                     active_h += 1
-            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.35:
+            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.25:
                 v_lines_rel.pop(0)
             else:
                 break
@@ -425,10 +425,10 @@ def detect_adaptive_table_with_merges(
             x0, x1 = v_lines_rel[-2], v_lines_rel[-1]
             active_h = 0
             for yh in h_lines_rel[1:-1]:
-                strip = h_mask[max(0, yh - 3) : min(sh, yh + 4), x0 + 1 : max(x0 + 2, x1 - 1)]
-                if strip.size and float(strip.any(axis=0).mean()) >= 0.40:
+                strip = h_mask[max(0, yh - 7) : min(sh, yh + 8), x0 + 1 : max(x0 + 2, x1 - 1)]
+                if strip.size and float(strip.any(axis=0).mean()) >= 0.35:
                     active_h += 1
-            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.35:
+            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.25:
                 v_lines_rel.pop()
             else:
                 break
@@ -440,19 +440,54 @@ def detect_adaptive_table_with_merges(
     while len(v_lines_rel) > 2 and (v_lines_rel[-1] - v_lines_rel[-2]) < max(7, int(table_w * 0.015)):
         v_lines_rel.pop()
 
-    # Prune spurious internal vertical lines caused by long hand-drawn arrows inside a single column
+    # Prune spurious internal vertical lines caused by long hand-drawn arrows (e.g., downward ditto arrows)
+    # inside a single column, while preserving real printed borders AND intentional 2-value column splits.
     if len(v_lines_rel) >= 4 and len(h_lines_rel) >= 4:
         col_widths = [v_lines_rel[i + 1] - v_lines_rel[i] for i in range(len(v_lines_rel) - 1)]
         med_cw = float(np.median(col_widths))
-        top_zone_end = min(sh, h_lines_rel[0] + max(18, int((h_lines_rel[-1] - h_lines_rel[0]) * 0.28)))
+        hdr0_y0, hdr0_y1 = h_lines_rel[0] + 2, max(h_lines_rel[0] + 3, h_lines_rel[1] - 1)
+        hdr1_y0, hdr1_y1 = h_lines_rel[1] + 2, max(h_lines_rel[1] + 3, h_lines_rel[2] - 1)
+        body_row_start = min(2, len(h_lines_rel) - 2)
+        body_row_end = max(body_row_start + 1, len(h_lines_rel) - 2)
         filtered_v = [v_lines_rel[0]]
         for idx in range(1, len(v_lines_rel) - 1):
             xv = v_lines_rel[idx]
-            left_gap = xv - filtered_v[-1]
-            right_gap = v_lines_rel[idx + 1] - xv
-            top_strip = v_mask[h_lines_rel[0] : top_zone_end, max(0, xv - 2) : min(sw, xv + 3)]
-            top_cov = float(top_strip.any(axis=1).mean()) if top_strip.size else 0.0
-            if top_cov < 0.12 and min(left_gap, right_gap) < max(14.0, med_cw * 0.78):
+            left_x = filtered_v[-1]
+            right_x = v_lines_rel[idx + 1]
+            left_gap = xv - left_x
+            right_gap = right_x - xv
+            x_lo, x_hi = max(0, xv - 3), min(sw, xv + 4)
+            s0 = v_mask[hdr0_y0:hdr0_y1, x_lo:x_hi]
+            s1 = v_mask[hdr1_y0:hdr1_y1, x_lo:x_hi]
+            top_cov = float(s0.any(axis=1).mean()) if s0.size else 0.0
+            sub_cov = float(s1.any(axis=1).mean()) if s1.size else 0.0
+            # Real printed column or sub-column dividers run through row 0 or row 1 of the header band.
+            # A vertical line missing from BOTH header rows whose left/right cell interiors lack
+            # simultaneous numbers is a hand-drawn ditto arrow splitting a single column in half.
+            if max(top_cov, sub_cov) < 0.45 and (left_gap + right_gap) < max(30.0, med_cw * 1.48):
+                if left_gap >= 6 and right_gap >= 6:
+                    both_active = 0
+                    total_rows = 0
+                    for r_idx in range(body_row_start, body_row_end):
+                        ry0 = h_lines_rel[r_idx] + 3
+                        ry1 = h_lines_rel[r_idx + 1] - 3
+                        if ry1 <= ry0 + 2:
+                            continue
+                        total_rows += 1
+                        l_cell = sub[ry0:ry1, left_x + 3 : max(left_x + 4, xv - 3)]
+                        r_cell = sub[ry0:ry1, xv + 3 : max(xv + 4, right_x - 3)]
+                        if l_cell.size and r_cell.size:
+                            l_bg = float(np.percentile(l_cell, 88))
+                            r_bg = float(np.percentile(r_cell, 88))
+                            l_ink = float(((l_bg - l_cell) > 22.0).mean())
+                            r_ink = float(((r_bg - r_cell) > 22.0).mean())
+                            if l_ink >= 0.045 and r_ink >= 0.045:
+                                both_active += 1
+                    # Genuine 2-value column split (e.g., hand-divided 과경/과고) has ink on BOTH sides
+                    # across >=35% of body rows; a ditto arrow has empty flanks in almost all rows.
+                    if total_rows > 0 and (both_active / float(total_rows)) >= 0.35:
+                        filtered_v.append(xv)
+                        continue
                 continue
             filtered_v.append(xv)
         filtered_v.append(v_lines_rel[-1])
@@ -514,16 +549,20 @@ def detect_adaptive_table_with_merges(
     # dividers from accidentally merging adjacent filled data cells while leaving header/footer merges intact.
     data_start = 2 if n_rows >= 6 else 0
     for r in range(data_start, n_rows - 1):
-        if float(has_bottom[r, :].mean()) >= 0.55:
+        row_cov = float(has_bottom[r, :].mean())
+        if row_cov >= 0.55:
             yh = h_lines_rel[r + 1]
-            y_lo = max(0, yh - 3)
-            y_hi = min(sh, yh + 4)
             for c in range(n_cols):
                 if not has_bottom[r, c]:
                     x0, x1 = v_lines_rel[c], v_lines_rel[c + 1]
                     sx0 = min(sw - 1, x0 + 2)
                     sx1 = max(sx0 + 1, min(sw, x1 - 1))
-                    if float(h_fine[y_lo:y_hi, sx0:sx1].any(axis=0).mean()) >= 0.25:
+                    # Outer edge columns deflect slightly under paper bow/camera tilt: search +/-8px there
+                    dy_band = 8 if (c <= 1 or c >= n_cols - 2) else 4
+                    y_lo = max(0, yh - dy_band)
+                    y_hi = min(sh, yh + dy_band + 1)
+                    min_cov = 0.18 if (row_cov >= 0.80 and (c <= 1 or c >= n_cols - 2)) else 0.25
+                    if float(h_fine[y_lo:y_hi, sx0:sx1].any(axis=0).mean()) >= min_cov:
                         has_bottom[r, c] = True
 
     if n_rows >= 6:
@@ -603,20 +642,32 @@ def strip_cell_border_coords(crop: Image.Image) -> tuple[int, int, int, int]:
     dark = (bg - gray) > 17.0
 
     top, bot, left, right = 0, h, 0, w
-    band_y = max(1, min(int(round(h * 0.22)), 2 if h <= 16 else max(3, int(round(h * 0.20)))))
-    band_x = max(1, min(int(round(w * 0.18)), 2 if w <= 18 else max(3, int(round(w * 0.18)))))
+    band_y = max(1, min(int(round(h * 0.16)), 2 if h <= 16 else max(3, int(round(h * 0.15)))))
+    band_x = max(1, min(int(round(w * 0.11)), 2 if w <= 18 else max(3, int(round(w * 0.10)))))
 
+    # A true horizontal table border spans >=74% of cell width AND touches both left & right quarters
+    # (prevents stripping top horizontal bars of handwritten '7' or '5' written near the top edge).
+    q_x = max(1, w // 4)
     for r in range(min(band_y, h // 3)):
-        if float(dark[r, :].mean()) >= 0.62:
+        row_d = dark[r, :]
+        if float(row_d.mean()) >= 0.72 and float(row_d[:q_x].mean()) >= 0.35 and float(row_d[-q_x:].mean()) >= 0.35:
             top = r + 1
     for r in range(h - 1, max(h - 1 - band_y, (2 * h) // 3), -1):
-        if float(dark[r, :].mean()) >= 0.62:
+        row_d = dark[r, :]
+        if float(row_d.mean()) >= 0.72 and float(row_d[:q_x].mean()) >= 0.35 and float(row_d[-q_x:].mean()) >= 0.35:
             bot = r
-    for c in range(min(band_x, w // 3)):
-        if float(dark[top:bot, c].mean()) >= 0.65:
+
+    # A true vertical table border spans >=80% of cell height AND touches BOTH top & bottom quarters
+    # (prevents slicing off tall handwritten '1' written near the left/right edge, e.g. '138', '181', '2641').
+    eff_h = max(1, bot - top)
+    q_y = max(1, eff_h // 4)
+    for c in range(min(band_x, w // 4)):
+        col_d = dark[top:bot, c]
+        if float(col_d.mean()) >= 0.80 and float(col_d[:q_y].mean()) >= 0.40 and float(col_d[-q_y:].mean()) >= 0.40:
             left = c + 1
-    for c in range(w - 1, max(w - 1 - band_x, (2 * w) // 3), -1):
-        if float(dark[top:bot, c].mean()) >= 0.65:
+    for c in range(w - 1, max(w - 1 - band_x, (3 * w) // 4), -1):
+        col_d = dark[top:bot, c]
+        if float(col_d.mean()) >= 0.80 and float(col_d[:q_y].mean()) >= 0.40 and float(col_d[-q_y:].mean()) >= 0.40:
             right = c
 
     # Ensure at least 1px clearance from table divider on medium/high-res cells
@@ -703,6 +754,7 @@ def snap_regions_to_local_borders(
 ) -> list[TableCellRegion]:
     """Conservatively snap cell top/bottom borders to follow bowed smartphone paper curves.
 
+    Operates on a resolution-normalized (~960px) canvas for 16x lower RAM & CPU on 12MP phone photos.
     Only moves a horizontal border when the global straight line misses the true border
     (nominal response < 9.5) and a continuous local grid line across a wide +/-2.5*cw
     strip is unambiguously stronger (>= 15.0 and >= 1.65x nominal). Flat scans stay untouched.
@@ -710,41 +762,56 @@ def snap_regions_to_local_borders(
     if len(regions) < 8:
         return regions
 
-    gray = np.asarray(image.convert("L"), dtype=np.float32)
+    orig_w, orig_h = image.size
+    scale = min(1.0, 960.0 / float(max(1, max(orig_w, orig_h))))
+    if scale < 1.0:
+        work = image.convert("L").resize(
+            (max(64, int(round(orig_w * scale))), max(64, int(round(orig_h * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    else:
+        work = image.convert("L")
+
+    gray = np.asarray(work, dtype=np.float32)
     h, w = gray.shape
+    sx = w / float(max(1, orig_w))
+    sy = h / float(max(1, orig_h))
+    sy_inv = orig_h / float(h)
     h_resp = np.maximum(0.0, box_mean_1d(gray, radius=max(6, h // 50), axis=0) - gray)
 
     snapped: list[TableCellRegion] = []
     for reg in regions:
         x1, y1, x2, y2 = reg.x1, reg.y1, reg.x2, reg.y2
-        cw, ch = x2 - x1, y2 - y1
+        sx1, sy1 = int(round(x1 * sx)), int(round(y1 * sy))
+        sx2, sy2 = int(round(x2 * sx)), int(round(y2 * sy))
+        cw, ch = sx2 - sx1, sy2 - sy1
         if cw < 6 or ch < 6 or reg.col_span >= 4:
             snapped.append(reg)
             continue
 
-        ctx_x1 = max(0, x1 - int(cw * 2.5))
-        ctx_x2 = min(w, x2 + int(cw * 2.5))
+        ctx_x1 = max(0, sx1 - int(cw * 2.5))
+        ctx_x2 = min(w, sx2 + int(cw * 2.5))
         dy_win = max(2, min(10, int(round(ch * 0.30))))
 
-        def _snap_y(y_nom: int) -> int:
-            lo = max(0, y_nom - dy_win)
-            hi = min(h, y_nom + dy_win + 1)
+        def _snap_y(y_nom_s: int, y_nom_orig: int) -> int:
+            lo = max(0, y_nom_s - dy_win)
+            hi = min(h, y_nom_s + dy_win + 1)
             if hi <= lo:
-                return y_nom
+                return y_nom_orig
             prof = h_resp[lo:hi, ctx_x1:ctx_x2].mean(axis=1)
-            nom_idx = y_nom - lo
+            nom_idx = y_nom_s - lo
             nom_val = float(prof[nom_idx]) if 0 <= nom_idx < len(prof) else 0.0
             if nom_val >= 9.5:
-                return y_nom
+                return y_nom_orig
             best_i = int(np.argmax(prof))
             best_val = float(prof[best_i])
             if best_val >= 15.0 and best_val >= nom_val * 1.65:
-                return lo + best_i
-            return y_nom
+                return max(0, min(orig_h, int(round((lo + best_i) * sy_inv))))
+            return y_nom_orig
 
-        ny1 = _snap_y(y1)
-        ny2 = _snap_y(y2)
-        if (ny2 - ny1) < max(5, int(ch * 0.65)):
+        ny1 = _snap_y(sy1, y1)
+        ny2 = _snap_y(sy2, y2)
+        if (ny2 - ny1) < max(5, int((y2 - y1) * 0.65)):
             ny1, ny2 = y1, y2
 
         snapped.append(

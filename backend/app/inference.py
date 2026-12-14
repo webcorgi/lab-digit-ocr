@@ -103,6 +103,72 @@ def normalize_numeric_prediction(text: str) -> str:
     return s
 
 
+def apply_column_decimal_consistency(cells: list[CellResult]) -> None:
+    """Recover faint/omitted decimal dots and strip uncertain ink-speck dots via column-scale consensus.
+
+    Strictly statistical & domain-agnostic: requires >=6 numeric cells in a single column and a
+    tight positive distribution, so mixed-scale columns (0/0.5/1/2), small tables, negative values,
+    and genuinely integer columns are never altered.
+    """
+    by_col: dict[int, list[CellResult]] = {}
+    for c in cells:
+        if c.cell_type == "number" and c.col_span == 1 and c.row_span == 1 and c.text:
+            by_col.setdefault(c.col, []).append(c)
+
+    for col_cells in by_col.values():
+        if len(col_cells) < 6:
+            continue
+
+        # --- Pass A: Recover missed decimal dot in a uniform fixed-decimal column (e.g. 276 -> 2.76) ---
+        by_dec_places: dict[int, list[float]] = {1: [], 2: []}
+        for c in col_cells:
+            if "." in c.text and not c.text.startswith(("-", ".")):
+                parts = c.text.split(".")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and len(parts[1]) in (1, 2):
+                    val = parse_numeric_value(c.text)
+                    if val is not None and val > 0:
+                        by_dec_places[len(parts[1])].append(val)
+
+        fixed_a = False
+        for d in (2, 1):
+            vals = by_dec_places[d]
+            if len(vals) >= 5 and (len(vals) / float(len(col_cells))) >= 0.65:
+                lo = float(np.percentile(vals, 5))
+                hi = float(np.percentile(vals, 95))
+                if lo > 0.0 and (hi / lo) <= 4.5:
+                    for c in col_cells:
+                        if c.text.isdigit() and len(c.text) >= d + 1 and not c.text.startswith("0"):
+                            raw_v = float(c.text)
+                            cand = f"{c.text[:-d]}.{c.text[-d:]}"
+                            cand_v = float(cand)
+                            if raw_v >= hi * 3.5 and (lo * 0.65) <= cand_v <= (hi * 1.45):
+                                c.text = cand
+                                c.numeric_value = cand_v
+                                c.original_text = cand
+                    fixed_a = True
+                    break
+        if fixed_a:
+            continue
+
+        # --- Pass B: Strip leading speck dot ('.28' -> '28') or low-conf stray dot in integer column ---
+        int_vals = [float(c.text) for c in col_cells if c.text.isdigit() and int(c.text) >= 10]
+        if len(int_vals) >= 5 and (len(int_vals) / float(len(col_cells))) >= 0.75:
+            lo = float(np.percentile(int_vals, 5))
+            hi = float(np.percentile(int_vals, 95))
+            if lo >= 10.0 and (hi / lo) <= 6.0:
+                for c in col_cells:
+                    if "." in c.text and (c.text.startswith(".") or c.confidence < 0.92):
+                        stripped = c.text.replace(".", "")
+                        raw_v = parse_numeric_value(f"0{c.text}" if c.text.startswith(".") else c.text)
+                        if stripped.isdigit() and raw_v is not None:
+                            cand_v = float(stripped)
+                            lo_ok = True if c.text.startswith(".") else (cand_v >= lo * 0.55)
+                            if raw_v <= lo * 0.30 and lo_ok and cand_v <= (hi * 1.45):
+                                c.text = stripped
+                                c.numeric_value = cand_v
+                                c.original_text = stripped
+
+
 class ModelNotReadyError(RuntimeError):
     """Raised when required ONNX model files have not been deployed to MODEL_DIR."""
 
@@ -565,9 +631,10 @@ class LabDigitOCREngine:
             else []
         )
 
-        # Infer true header row limit: account for optional row-0 wide metadata banner + 2-tier merged headers
+        # Infer true header row limit: only treat row 0 as an extra top metadata banner when a cell spans
+        # at least half the table width (never confuse 3-col grouped headers like '경도 (11 mm)' for a banner).
         has_top_meta_banner = any(
-            r.row == 0 and (r.col_span >= 3 or (r.x2 - r.x1) > image.width * 0.28)
+            r.row == 0 and (r.col_span >= max(6, grid_cols // 2) or (r.x2 - r.x1) > image.width * 0.45)
             for r in regions
         )
         if grid_rows >= 6 and has_top_meta_banner:
@@ -796,18 +863,17 @@ class LabDigitOCREngine:
             for idx, pred in zip(parseq_primary_indices, p1_preds):
                 parseq_out[idx] = pred
 
-            # Smart 2-View TTA Rescue ONLY on genuinely uncertain cells where PARSeq and masked PP-OCRv5 do not already agree
+            # Smart 2-View TTA Rescue on uncertain cells (fine-tuned PARSeq leads; PP-OCRv5 only breaks 50/50 ties)
             uncertain: list[tuple[float, int]] = []
             for idx in parseq_primary_indices:
                 p_txt, p_conf, p_ccs = parseq_out[idx]
                 p_valid = parse_numeric_value(p_txt) is not None
                 km_raw, km_conf, _ = korean_num_out.get(idx, ("", 0.0, []))
                 km_txt = normalize_numeric_prediction(km_raw)
-                # If two independent model families (PARSeq ViT + PP-OCRv5 SVTR) already agree cleanly, skip 2nd pass!
                 if p_valid and p_txt and p_txt == km_txt:
                     parseq_out[idx] = (p_txt, max(p_conf, min(0.99, (p_conf + km_conf) * 0.52)), p_ccs)
                     continue
-                if (not p_valid) or p_conf < 0.85:
+                if (not p_valid) or p_conf < 0.90:
                     uncertain.append((p_conf if p_valid else p_conf * 0.5, idx))
             uncertain.sort(key=lambda x: x[0])
             rescue_indices = [idx for _, idx in uncertain[:90]]
@@ -821,11 +887,11 @@ class LabDigitOCREngine:
                     t1, c1, cc1 = parseq_out[idx]
                     tk_raw, ck, cck = korean_num_out.get(idx, ("", 0.0, []))
                     tk = normalize_numeric_prediction(tk_raw)
-                    # Weighted consensus: PARSeq(whiten)=1.35, PARSeq(raw)=1.25, PP-OCRv5(masked, 0ms free)=0.75
+                    # Fine-tuned PARSeq(whiten)=1.20 & PARSeq(raw)=1.08 dominate; pretrained PP-OCRv5=0.25 tie-breaker only
                     candidates = [
-                        (t1, c1, cc1, 1.35),
-                        (t2, c2, cc2, 1.25),
-                        (tk, ck, cck[: len(tk)] if cck else [], 0.75),
+                        (t1, c1, cc1, 1.20),
+                        (t2, c2, cc2, 1.08),
+                        (tk, ck, cck[: len(tk)] if cck else [], 0.25),
                     ]
                     scores_by_txt: dict[str, float] = {}
                     best_meta: dict[str, tuple[float, list[float]]] = {}
@@ -996,6 +1062,8 @@ class LabDigitOCREngine:
                     original_text=text,
                 )
             )
+
+        apply_column_decimal_consistency(cells)
 
         detected_date = extract_date_from_texts(metadata_lines + header_texts)
         sheet_title_suggestion = suggest_sheet_title(metadata_lines, header_texts, detected_date)

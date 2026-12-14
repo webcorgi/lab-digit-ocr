@@ -29,12 +29,17 @@
     "input_channels": 3,
     "quantized_int8": false,
     "confidence_threshold": 0.95,
-    "updated_at": "2026-12-14T09:00:00+00:00"
+    "updated_at": "2026-12-14T18:21:06.992243+00:00"
   },
   "doc_ori": {
     "filename": "doc_ori.onnx",
     "architecture": "PP-LCNet_x1_0_doc_ori",
-    "angles_cw": [0, 90, 180, 270]
+    "angles_cw": [
+      0,
+      90,
+      180,
+      270
+    ]
   },
   "text_det": {
     "filename": "text_det.onnx",
