@@ -54,8 +54,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --cpu=1 \
   --memory=1Gi \
   --concurrency=10 \
-  --timeout=60 \
-  --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@ALLOWED_ORIGINS=${ALLOWED_ORIGINS}"
+  --timeout=180 \
+  --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=${ALLOWED_ORIGINS}"
 
 echo "[OK] Cloud Run deployment complete."
 gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)'

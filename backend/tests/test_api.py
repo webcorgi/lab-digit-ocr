@@ -202,3 +202,19 @@ def test_batch_excel_export_creates_unique_sheets_and_consolidated_review(temp_o
     assert wb["exp_sheet_2"]["B2"].value == 99.1
     assert wb["검수필요목록"].max_row == 3  # Header + 2 review/edited rows across both sheets
 
+
+def test_recognize_accepts_manual_rotation_and_returns_upright_preview(temp_onnx_models_dir: Path, tmp_path: Path):
+    client = _make_test_client(temp_onnx_models_dir, tmp_path / "al")
+    png = create_ruled_table_image(rows=2, cols=2)
+    rec = client.post(
+        "/api/v1/recognize",
+        files={"file": ("rotated_sheet.png", png, "image/png")},
+        data={"mode": "table", "rotation": "90"},
+    )
+    assert rec.status_code == 200
+    body = rec.json()
+    assert body["applied_rotation"] == 90
+    assert body["upright_image_base64"] is not None
+    assert body["upright_image_base64"].startswith("data:image/jpeg;base64,")
+
+

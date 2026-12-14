@@ -11,28 +11,46 @@ import type {
   HealthResponse,
   RecognitionMode,
   RecognitionResponse,
+  RotationOption,
 } from "./types";
 import "./styles.css";
 
 const ALLOWED_REGEX = /^[0-9.,-]*$/;
 const LOCAL_BANK_KEY = "lab_ocr_learning_bank_v1";
-const SAMPLE_MATRICES: Array<{ name: string; rows: string[][] }> = [
+
+interface SampleSheetSpec {
+  name: string;
+  title: string;
+  dateLine: string;
+  rotateCw90?: boolean;
+  rows: string[][];
+}
+
+const SAMPLE_SHEETS: SampleSheetSpec[] = [
   {
-    name: "sample_exp_01.png",
+    name: "apple_goldenball_01.png",
+    title: "품종: 골든볼 (C06-2)",
+    dateLine: "실험일자: 2026. 12. 10.",
+    rotateCw90: true,
     rows: [
-      ["12.45", "-0.38", "1,024.5", "0.0042"],
-      ["15.80", "-1.12", "980.0", "0.0051"],
-      ["18.22", "-2.05", "1,150.25", "0.0039"],
-      ["21.90", "0.00", "1,290.8", "0.0047"],
+      ["번호", "과중(g)", "당도(Brix)", "산도(mL)"],
+      ["1", "325.9", "12.5", "2.35"],
+      ["2", "291.0", "13.3", "2.85"],
+      ["3", "289.1", "13.6", "1.89"],
+      ["4", "320.4", "13.2", "1.70"],
     ],
   },
   {
-    name: "sample_exp_02.png",
+    name: "apple_arisoo_02.png",
+    title: "품종: 아리수 (A02-1)",
+    dateLine: "실험일자: 2026. 12. 11.",
+    rotateCw90: false,
     rows: [
-      ["34.10", "-4.55", "2,400.0", "0.0125"],
-      ["38.75", "-3.20", "2,510.5", "0.0138"],
-      ["41.05", "-1.95", "2,625.25", "0.0144"],
-      ["45.60", "0.25", "2,780.0", "0.0159"],
+      ["번호", "과중(g)", "당도(Brix)", "산도(mL)"],
+      ["1", "278.4", "14.1", "1.95"],
+      ["2", "284.2", "13.8", "2.04"],
+      ["3", "269.5", "14.5", "1.88"],
+      ["4", "295.0", "13.9", "2.11"],
     ],
   },
 ];
@@ -51,6 +69,9 @@ interface BatchItem {
   id: string;
   file: File;
   previewUrl: string;
+  rotationOverride: RotationOption;
+  sheetTitle: string;
+  metadataLines: string[];
   status: "queued" | "processing" | "done" | "error";
   error: string | null;
   result: RecognitionResponse | null;
@@ -127,6 +148,10 @@ function getActiveItem(): BatchItem | null {
   return state.items.find((x) => x.id === state.activeItemId) ?? state.items[0];
 }
 
+function isStrictNumericMode(): boolean {
+  return state.mode === "digits_only" || state.mode === "single_sequence";
+}
+
 function esc(str: string): string {
   return str
     .replace(/&/g, "&amp;")
@@ -136,30 +161,47 @@ function esc(str: string): string {
     .replace(/'/g, "&#39;");
 }
 
+function fileStem(name: string): string {
+  return name.replace(/\.[^.]+$/, "") || "Sheet";
+}
+
 function setToast(type: "ok" | "err", text: string): void {
   state.toast = { type, text };
   render();
 }
 
-function buildSampleFile(name: string, matrix: string[][]): Promise<File> {
+function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
   return new Promise((resolve, reject) => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 880;
-    canvas.height = 460;
-    const ctx = canvas.getContext("2d");
+    const base = document.createElement("canvas");
+    base.width = 960;
+    base.height = 540;
+    const ctx = base.getContext("2d");
     if (!ctx) {
       reject(new Error("Canvas unavailable"));
       return;
     }
     ctx.fillStyle = "#fafaf9";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, base.width, base.height);
+
+    // Top metadata banner (title + date)
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "700 24px 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.fillText(spec.title, 52, 42);
+    ctx.textAlign = "right";
+    ctx.fillText(spec.dateLine, base.width - 52, 42);
+    ctx.textAlign = "left";
 
     const mx = 48;
-    const my = 44;
-    const rows = matrix.length;
-    const cols = matrix[0].length;
-    const cw = (canvas.width - mx * 2) / cols;
-    const ch = (canvas.height - my * 2) / rows;
+    const my = 78;
+    const rows = spec.rows.length;
+    const cols = spec.rows[0].length;
+    const cw = (base.width - mx * 2) / cols;
+    const ch = (base.height - my - 38) / rows;
+
+    // Header row subtle gray fill
+    ctx.fillStyle = "#e5e7eb";
+    ctx.fillRect(mx, my, base.width - mx * 2, ch);
 
     ctx.strokeStyle = "#334155";
     ctx.lineWidth = 2.5;
@@ -167,32 +209,48 @@ function buildSampleFile(name: string, matrix: string[][]): Promise<File> {
       const y = my + r * ch;
       ctx.beginPath();
       ctx.moveTo(mx, y);
-      ctx.lineTo(canvas.width - mx, y);
+      ctx.lineTo(base.width - mx, y);
       ctx.stroke();
     }
     for (let c = 0; c <= cols; c++) {
       const x = mx + c * cw;
       ctx.beginPath();
       ctx.moveTo(x, my);
-      ctx.lineTo(x, canvas.height - my);
+      ctx.lineTo(x, my + rows * ch);
       ctx.stroke();
     }
 
     ctx.fillStyle = "#0f172a";
-    ctx.font = "600 28px 'Segoe Print', 'Comic Sans MS', sans-serif";
-    ctx.textBaseline = "middle";
-    matrix.forEach((rowVals, r) => {
+    spec.rows.forEach((rowVals, r) => {
+      ctx.font =
+        r === 0
+          ? "700 24px 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif"
+          : "600 27px 'Segoe Print', 'Comic Sans MS', sans-serif";
       rowVals.forEach((val, c) => {
-        ctx.fillText(val, mx + c * cw + 24, my + r * ch + ch / 2);
+        ctx.fillText(val, mx + c * cw + 22, my + r * ch + ch / 2);
       });
     });
 
-    canvas.toBlob((blob) => {
+    let outCanvas = base;
+    if (spec.rotateCw90) {
+      const rot = document.createElement("canvas");
+      rot.width = base.height;
+      rot.height = base.width;
+      const rctx = rot.getContext("2d");
+      if (rctx) {
+        rctx.translate(rot.width / 2, rot.height / 2);
+        rctx.rotate(Math.PI / 2);
+        rctx.drawImage(base, -base.width / 2, -base.height / 2);
+        outCanvas = rot;
+      }
+    }
+
+    outCanvas.toBlob((blob) => {
       if (!blob) {
         reject(new Error("샘플 생성 실패"));
         return;
       }
-      resolve(new File([blob], name, { type: "image/png" }));
+      resolve(new File([blob], spec.name, { type: "image/png" }));
     }, "image/png");
   });
 }
@@ -241,6 +299,9 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
     id: `img_${itemSeq++}`,
     file,
     previewUrl: URL.createObjectURL(file),
+    rotationOverride: "auto",
+    sheetTitle: fileStem(file.name),
+    metadataLines: [],
     status: "queued",
     error: null,
     result: null,
@@ -274,14 +335,24 @@ async function processQueue(): Promise<void> {
           state.apiBaseUrl,
           next.file,
           state.mode,
-          state.confidenceThreshold
+          state.confidenceThreshold,
+          next.rotationOverride
         );
-        // Guard in case user deleted item mid-flight
         if (!state.items.some((x) => x.id === next.id)) continue;
         next.result = res;
-        next.cells = res.cells;
-        const firstWarn = res.cells.find((c) => c.needs_review);
-        next.selectedCellId = firstWarn?.cell_id ?? res.cells[0]?.cell_id ?? null;
+        next.cells = res.cells.map((c) => ({
+          ...c,
+          row_span: c.row_span ?? 1,
+          col_span: c.col_span ?? 1,
+          cell_type: c.cell_type ?? "text",
+        }));
+        next.metadataLines = [...(res.metadata_lines ?? [])];
+        if (res.sheet_title_suggestion) {
+          next.sheetTitle = res.sheet_title_suggestion;
+        }
+        const firstWarn = next.cells.find((c) => c.needs_review);
+        const firstNonEmpty = next.cells.find((c) => c.cell_type !== "empty");
+        next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
         next.status = "done";
       } catch (err) {
         if (!state.items.some((x) => x.id === next.id)) continue;
@@ -294,6 +365,21 @@ async function processQueue(): Promise<void> {
     state.queueRunning = false;
     render();
   }
+}
+
+async function rotateActiveItem(deltaCcwDeg: number): Promise<void> {
+  const active = getActiveItem();
+  if (!active || active.status === "processing") return;
+  const currentDeg =
+    active.rotationOverride === "auto"
+      ? (active.result?.applied_rotation ?? 0)
+      : Number(active.rotationOverride);
+  const nextDeg = (((currentDeg + deltaCcwDeg) % 360) + 360) % 360;
+  active.rotationOverride = String(nextDeg) as RotationOption;
+  active.status = "queued";
+  active.error = null;
+  render();
+  await processQueue();
 }
 
 async function rerunAllItems(): Promise<void> {
@@ -340,10 +426,12 @@ function selectCell(cellId: string, focusInput = false): void {
   });
   updateFocusStrip();
   if (focusInput) {
-    const inp = document.querySelector<HTMLInputElement>(`input[data-edit-cell="${CSS.escape(cellId)}"]`);
+    const inp = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      `[data-edit-cell="${CSS.escape(cellId)}"]`
+    );
     if (inp) {
       inp.focus();
-      inp.select();
+      if ("select" in inp) inp.select();
     }
   }
 }
@@ -367,14 +455,27 @@ function updateFocusStrip(): void {
     strip.innerHTML = "";
     return;
   }
+  const typeLabel: Record<string, string> = {
+    header: "헤더",
+    metadata: "표 정보",
+    date: "날짜",
+    number: "숫자",
+    text: "텍스트",
+    empty: "빈 칸",
+  };
   const statusText = sel.edited
     ? "수정됨"
-    : sel.needs_review
-      ? `확인 필요 (${(sel.confidence * 100).toFixed(1)}%)`
-      : `신뢰도 ${(sel.confidence * 100).toFixed(1)}%`;
+    : sel.cell_type === "empty"
+      ? "빈 칸"
+      : sel.needs_review
+        ? `확인 필요 (${(sel.confidence * 100).toFixed(1)}%)`
+        : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
+  const spanLabel =
+    sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span} 병합)` : "";
+
   strip.innerHTML = `
     <div class="focus-info">
-      <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열</span>
+      <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열${spanLabel}</span>
       <span class="focus-conf">${statusText}</span>
     </div>
     ${sel.crop_base64 ? `<img src="${sel.crop_base64}" alt="선택 셀 원본" class="crop-thumb" />` : ""}
@@ -423,7 +524,7 @@ function updateSummaryChips(): void {
 function syncCellVisual(cell: CellResult): void {
   const td = document.querySelector<HTMLElement>(`[data-cell-td="${CSS.escape(cell.cell_id)}"]`);
   const bbox = document.querySelector<HTMLElement>(`[data-bbox-id="${CSS.escape(cell.cell_id)}"]`);
-  const invalid = !ALLOWED_REGEX.test(cell.text);
+  const invalid = isStrictNumericMode() && !ALLOWED_REGEX.test(cell.text);
   const warn = cell.needs_review && !cell.edited;
 
   if (td) {
@@ -436,9 +537,11 @@ function syncCellVisual(cell: CellResult): void {
         ? `<span class="tag-err">숫자·기호만</span>`
         : cell.edited
           ? `<span class="tag-edit">수정됨</span>`
-          : warn
-            ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
-            : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
+          : cell.cell_type === "empty" && !cell.text
+            ? ""
+            : warn
+              ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
+              : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
     }
   }
   if (bbox) {
@@ -454,8 +557,11 @@ async function copyCurrentTable(): Promise<void> {
   const active = getActiveItem();
   if (!active?.result) return;
   const map = new Map<string, string>();
-  for (const c of active.cells) map.set(`${c.row}:${c.col}`, c.text);
+  for (const c of active.cells) map.set(`${c.row}:${c.col}`, c.text.replace(/\n+/g, " "));
   const lines: string[] = [];
+  for (const meta of active.metadataLines) {
+    if (meta.trim()) lines.push(meta.trim());
+  }
   for (let r = 0; r < active.result.rows; r++) {
     const rv: string[] = [];
     for (let c = 0; c < active.result.cols; c++) rv.push(map.get(`${r}:${c}`) ?? "");
@@ -475,12 +581,16 @@ async function handleDownloadSingleExcel(): Promise<void> {
   state.exporting = true;
   render();
   try {
-    const stem = active.file.name.replace(/\.[^.]+$/, "") || "lab_digits";
+    const stem = active.sheetTitle.trim() || fileStem(active.file.name);
     await downloadExcel(state.apiBaseUrl, {
       filename: `${stem}_result.xlsx`,
+      sheetTitle: stem,
       rows: active.result.rows,
       cols: active.result.cols,
       confidenceThreshold: active.result.confidence_threshold,
+      metadataLines: active.metadataLines,
+      detectedDate: active.result.detected_date,
+      includeAxisHeaders: isStrictNumericMode() ? true : false,
       cells: active.cells,
     });
     state.toast = { type: "ok", text: `${stem}_result.xlsx 파일을 다운로드했습니다.` };
@@ -503,21 +613,24 @@ async function handleDownloadBatchExcel(): Promise<void> {
   state.exporting = true;
   render();
   try {
-    const fname = `lab_digits_batch_${doneItems.length}sheets.xlsx`;
+    const fname = `lab_sheets_${doneItems.length}장.xlsx`;
     await downloadBatchExcel(state.apiBaseUrl, {
       filename: fname,
       sheets: doneItems.map((item) => ({
-        sheetTitle: item.file.name,
+        sheetTitle: item.sheetTitle.trim() || fileStem(item.file.name),
         sourceFilename: item.file.name,
         rows: item.result!.rows,
         cols: item.result!.cols,
         confidenceThreshold: item.result!.confidence_threshold,
+        metadataLines: item.metadataLines,
+        detectedDate: item.result!.detected_date,
+        includeAxisHeaders: isStrictNumericMode() ? true : false,
         cells: item.cells,
       })),
     });
     state.toast = {
       type: "ok",
-      text: `${doneItems.length}장 통합 엑셀(${fname})을 다운로드했습니다.`,
+      text: `${doneItems.length}장 통합 엑셀(${fname}, 시트 ${doneItems.length}개)을 다운로드했습니다.`,
     };
   } catch (err) {
     state.toast = { type: "err", text: err instanceof Error ? err.message : "통합 엑셀 생성에 실패했습니다." };
@@ -529,7 +642,7 @@ async function handleDownloadBatchExcel(): Promise<void> {
 
 async function handleSaveCorrections(): Promise<void> {
   const allEdits = getAllEditedEntries().filter(
-    ({ cell }) => Boolean(cell.crop_base64) && ALLOWED_REGEX.test(cell.text) && cell.text.trim().length > 0
+    ({ cell }) => Boolean(cell.crop_base64) && cell.text.trim().length > 0
   );
   if (!allEdits.length || state.savingAl) return;
 
@@ -539,7 +652,7 @@ async function handleSaveCorrections(): Promise<void> {
   const now = new Date().toISOString();
   const existingKeys = new Set(state.learningBank.map((x) => `${x.source_filename}:${x.id}`));
   const nextBank = [...state.learningBank];
-  const byFile = new Map<string, CellResult[]>();
+  const numericByFile = new Map<string, CellResult[]>();
 
   for (const { item, cell } of allEdits) {
     const srcName = item.file.name;
@@ -560,15 +673,17 @@ async function handleSaveCorrections(): Promise<void> {
       nextBank.push(entry);
       existingKeys.add(key);
     }
-    const bucket = byFile.get(srcName) ?? [];
-    bucket.push(cell);
-    byFile.set(srcName, bucket);
+    if (ALLOWED_REGEX.test(cell.text.trim())) {
+      const bucket = numericByFile.get(srcName) ?? [];
+      bucket.push(cell);
+      numericByFile.set(srcName, bucket);
+    }
   }
 
   state.learningBank = nextBank;
   persistLearningBank(nextBank);
 
-  for (const [srcName, cells] of byFile.entries()) {
+  for (const [srcName, cells] of numericByFile.entries()) {
     try {
       await submitActiveLearningFeedback(state.apiBaseUrl, srcName, cells);
     } catch {
@@ -603,6 +718,8 @@ function handleExportLearningJson(): void {
 function handleCellKeyNav(e: KeyboardEvent, row: number, col: number): void {
   const active = getActiveItem();
   if (!active?.result) return;
+  if (e.target instanceof HTMLTextAreaElement && e.key === "Enter" && e.shiftKey) return;
+
   let nextR = row;
   let nextC = col;
   if (e.key === "Enter") {
@@ -618,7 +735,11 @@ function handleCellKeyNav(e: KeyboardEvent, row: number, col: number): void {
   } else {
     return;
   }
-  const target = active.cells.find((c) => c.row === nextR && c.col === nextC);
+  const target =
+    active.cells.find((c) => c.row === nextR && c.col === nextC) ??
+    active.cells.find(
+      (c) => nextR >= c.row && nextR < c.row + c.row_span && nextC >= c.col && nextC < c.col + c.col_span
+    );
   if (target) selectCell(target.cell_id, true);
 }
 
@@ -662,11 +783,11 @@ function renderUploadHero(): string {
             <line x1="12" y1="3" x2="12" y2="15"/>
           </svg>
         </div>
-        <p class="drop-title">손글씨 숫자 사진을 올려주세요</p>
-        <p class="drop-hint">여러 장 동시 드래그 · 선택 · <span class="mono">Ctrl+V</span> 붙여넣기 지원 (최대 50장)</p>
+        <p class="drop-title">실험지 사진을 올려주세요 (회전 자동 보정)</p>
+        <p class="drop-hint">한글 · 날짜 · 숫자 · 병합 표 그대로 인식 · 여러 장 올리면 시트별로 엑셀 1개에 저장 (최대 50장 · Ctrl+V)</p>
         <div class="drop-actions">
           <button type="button" class="btn btn-primary" id="btn-pick-file">사진 선택 (여러 장 가능)</button>
-          <button type="button" class="btn btn-ghost" id="btn-sample-batch">샘플 2장 체험</button>
+          <button type="button" class="btn btn-ghost" id="btn-sample-batch">샘플 2장 체험 (회전 포함)</button>
         </div>
       </div>
     </div>
@@ -694,10 +815,11 @@ function renderQueueBar(): string {
           lowN > 0 ? `확인 ${lowN}` : "완료"
         }</span>`;
       }
+      const thumbSrc = item.result?.upright_image_base64 || item.previewUrl;
       return `
         <div class="queue-item ${isAct ? "active" : ""}" data-select-item="${esc(item.id)}" role="button" tabindex="0">
-          <img src="${item.previewUrl}" alt="" class="queue-thumb" />
-          <span class="queue-name" title="${esc(item.file.name)}">${esc(item.file.name)}</span>
+          <img src="${thumbSrc}" alt="" class="queue-thumb" />
+          <span class="queue-name" title="${esc(item.sheetTitle)}">${esc(item.sheetTitle)}</span>
           ${badgeHtml}
           <button type="button" class="queue-remove" data-remove-item="${esc(item.id)}" aria-label="삭제">✕</button>
         </div>`;
@@ -725,7 +847,7 @@ function renderActiveItemBody(item: BatchItem): string {
     return `
       <div class="loading-card">
         <div class="spinner"></div>
-        <p class="loading-title">${item.status === "processing" ? "숫자를 읽고 있습니다..." : "인식 대기 중..."}</p>
+        <p class="loading-title">${item.status === "processing" ? "회전 보정 및 표·글자·숫자를 읽고 있습니다..." : "인식 대기 중..."}</p>
         <p class="loading-sub">${esc(item.file.name)}</p>
       </div>
     `;
@@ -761,27 +883,58 @@ function renderActiveItemBody(item: BatchItem): string {
       const height = ((y2 - y1) / res.image_height) * 100;
       const cls = [
         "bbox",
-        c.edited ? "box-edited" : c.needs_review ? "box-warn" : "",
+        c.edited
+          ? "box-edited"
+          : c.cell_type === "empty"
+            ? "box-empty"
+            : c.cell_type === "header" || c.cell_type === "metadata"
+              ? "box-header"
+              : c.needs_review
+                ? "box-warn"
+                : "",
         item.selectedCellId === c.cell_id ? "box-selected" : "",
       ]
         .filter(Boolean)
         .join(" ");
       return `<button type="button" class="${cls}" data-bbox-id="${esc(c.cell_id)}"
         style="left:${left}%;top:${top}%;width:${width}%;height:${height}%"
-        title="${c.row + 1}행 ${c.col + 1}열: ${esc(c.text)}"></button>`;
+        title="${c.row + 1}행 ${c.col + 1}열: ${esc(c.text.replace(/\n/g, " "))}"></button>`;
     })
     .join("");
 
+  // Render true rowspan/colspan merged HTML table using occupancy matrix
+  const covered = new Set<string>();
   const hdrs = Array.from({ length: res.cols }, (_, c) => `<th>${c + 1}열</th>`).join("");
   const rowsHtml = Array.from({ length: res.rows }, (_, r) => {
-    const tds = Array.from({ length: res.cols }, (_, c) => {
+    const tds: string[] = [];
+    for (let c = 0; c < res.cols; c++) {
+      if (covered.has(`${r}:${c}`)) continue;
       const cell = map.get(`${r}:${c}`);
-      if (!cell) return `<td class="cell-empty">—</td>`;
-      const inv = !ALLOWED_REGEX.test(cell.text);
+      if (!cell) {
+        tds.push(`<td class="cell-empty">—</td>`);
+        continue;
+      }
+      const rSpan = Math.max(1, cell.row_span ?? 1);
+      const cSpan = Math.max(1, cell.col_span ?? 1);
+      for (let rr = r; rr < r + rSpan; rr++) {
+        for (let cc = c; cc < c + cSpan; cc++) {
+          if (rr !== r || cc !== c) covered.add(`${rr}:${cc}`);
+        }
+      }
+
+      const inv = isStrictNumericMode() && !ALLOWED_REGEX.test(cell.text);
       const warn = cell.needs_review && !cell.edited;
       const dim = state.onlyReviewFocus && !warn && !cell.edited;
+      const isHeader = cell.cell_type === "header";
+      const isMeta = cell.cell_type === "metadata";
+      const isEmpty = cell.cell_type === "empty";
+      const isNum = cell.cell_type === "number";
+
       const cls = [
         "cell-td",
+        isHeader ? "is-header" : "",
+        isMeta ? "is-meta" : "",
+        isEmpty ? "is-empty-cell" : "",
         warn ? "is-warn" : "",
         cell.edited ? "is-edited" : "",
         inv ? "is-invalid" : "",
@@ -790,26 +943,52 @@ function renderActiveItemBody(item: BatchItem): string {
       ]
         .filter(Boolean)
         .join(" ");
+
       const sub = inv
         ? `<span class="tag-err">숫자·기호만</span>`
         : cell.edited
           ? `<span class="tag-edit">수정됨</span>`
-          : warn
-            ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
-            : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
-      return `
-        <td class="${cls}" data-cell-td="${esc(cell.cell_id)}">
-          <input type="text" class="cell-input mono" data-edit-cell="${esc(cell.cell_id)}"
-            data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />
-          <div class="cell-sub">${sub}</div>
-        </td>`;
-    }).join("");
-    return `<tr><th class="row-hdr">${r + 1}</th>${tds}</tr>`;
+          : isEmpty && !cell.text
+            ? ""
+            : warn
+              ? `<span class="tag-warn">${(cell.confidence * 100).toFixed(0)}%</span>`
+              : `<span class="tag-ok">${(cell.confidence * 100).toFixed(0)}%</span>`;
+
+      const spanAttr = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ""}${cSpan > 1 ? ` colspan="${cSpan}"` : ""}`;
+      const useTextarea = cell.text.includes("\n") || cSpan >= 3;
+      const inputCls = isNum
+        ? "cell-input mono"
+        : isMeta || cSpan >= 3
+          ? "cell-input is-left-align"
+          : "cell-input is-text-align";
+
+      const editorHtml = useTextarea
+        ? `<textarea class="cell-textarea" rows="${Math.min(4, Math.max(2, cell.text.split("\n").length))}"
+            data-edit-cell="${esc(cell.cell_id)}" data-row="${r}" data-col="${c}"
+            aria-label="${r + 1}행 ${c + 1}열">${esc(cell.text)}</textarea>`
+        : `<input type="text" class="${inputCls}" data-edit-cell="${esc(cell.cell_id)}"
+            data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />`;
+
+      tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}">${editorHtml}<div class="cell-sub">${sub}</div></td>`);
+    }
+    return `<tr><th class="row-hdr">${r + 1}</th>${tds.join("")}</tr>`;
   }).join("");
 
   const allEdited = getAllEditedEntries();
   const bankN = state.learningBank.length;
   const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
+  const stageImgSrc = res.upright_image_base64 || item.previewUrl;
+  const rotTag =
+    res.applied_rotation !== 0
+      ? `<span class="rot-badge">${item.rotationOverride === "auto" ? "자동" : "수동"} ${res.applied_rotation}° 보정</span>`
+      : "";
+
+  const metaLinesHtml = item.metadataLines
+    .map(
+      (line, idx) =>
+        `<input type="text" class="meta-line-input" data-meta-idx="${idx}" value="${esc(line)}" aria-label="표 상단 정보 ${idx + 1}" />`
+    )
+    .join("");
 
   return `
     <div class="action-bar">
@@ -834,7 +1013,7 @@ function renderActiveItemBody(item: BatchItem): string {
           doneCount > 1
             ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>현재 시트만</button>
                <button type="button" class="btn btn-success btn-sm" id="btn-export-batch" ${state.exporting ? "disabled" : ""}>
-                 ${state.exporting ? "생성 중..." : `통합 엑셀(.xlsx) 다운로드 (${doneCount}장)`}
+                 ${state.exporting ? "생성 중..." : `통합 엑셀(.xlsx) 다운로드 (${doneCount}시트)`}
                </button>`
             : `<button type="button" class="btn btn-success btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>
                  ${state.exporting ? "생성 중..." : "엑셀(.xlsx) 다운로드"}
@@ -847,11 +1026,15 @@ function renderActiveItemBody(item: BatchItem): string {
       <section class="panel">
         <div class="panel-head">
           <span>원본 이미지</span>
-          <span class="mono" style="font-size:0.75rem;color:var(--muted)">${esc(item.file.name)}</span>
+          <div class="panel-head-tools">
+            ${rotTag}
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-rot-ccw" title="왼쪽 90° 회전 후 다시 인식">↺ 90°</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-rot-cw" title="오른쪽 90° 회전 후 다시 인식">↻ 90°</button>
+          </div>
         </div>
         <div class="panel-body">
           <div class="overlay-stage">
-            <img src="${item.previewUrl}" alt="원본 이미지" class="overlay-img" />
+            <img src="${stageImgSrc}" alt="보정된 원본 이미지" class="overlay-img" />
             <div class="overlay-boxes">${boxes}</div>
           </div>
         </div>
@@ -860,9 +1043,17 @@ function renderActiveItemBody(item: BatchItem): string {
       <section class="panel">
         <div class="panel-head">
           <span>인식 결과 (클릭해 바로 수정)</span>
-          <span class="mono" style="font-size:0.75rem;color:var(--muted)">평균 ${(res.average_confidence * 100).toFixed(1)}%</span>
+          <span class="mono" style="font-size:0.75rem;color:var(--muted)">평균 ${(res.average_confidence * 100).toFixed(1)}% · ${(res.inference_ms / 1000).toFixed(1)}초</span>
         </div>
         <div class="panel-body">
+          <div class="meta-strip">
+            <div class="meta-row">
+              <span class="meta-label">엑셀 시트명</span>
+              <input type="text" id="sheet-title-input" class="sheet-title-input" maxlength="31" value="${esc(item.sheetTitle)}" />
+              ${res.detected_date ? `<span class="date-chip mono">날짜 ${esc(res.detected_date)}</span>` : ""}
+            </div>
+            ${metaLinesHtml}
+          </div>
           <div id="focus-strip" class="focus-strip"></div>
           <div class="table-wrap">
             <table class="sheet-table">
@@ -872,7 +1063,7 @@ function renderActiveItemBody(item: BatchItem): string {
           </div>
           <div class="kbd-hint">
             <span>Enter · ↑↓ 셀 이동</span>
-            <span>노란 칸 = 확인 필요 · 파란 칸 = 수정됨</span>
+            <span>노란 칸 = 확인 필요 · 파란 칸 = 수정됨 · 병합 표 그대로 엑셀 저장</span>
           </div>
         </div>
       </section>
@@ -932,13 +1123,14 @@ function render(): void {
               <line x1="10" y1="3" x2="10" y2="21"/>
             </svg>
           </div>
-          <h1 class="brand-title">필기체 숫자 → 엑셀</h1>
+          <h1 class="brand-title">실험지 표 → 엑셀</h1>
         </div>
 
         <div class="header-right">
           <div class="segmented" role="group" aria-label="인식 모드">
-            <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표</button>
-            <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 숫자</button>
+            <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표 (글자·숫자)</button>
+            <button type="button" class="seg-btn ${state.mode === "digits_only" ? "active" : ""}" data-mode="digits_only">숫자만</button>
+            <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
           </div>
           ${renderStatusDot()}
           <button type="button" class="btn btn-icon" id="btn-settings" title="설정" aria-label="설정">
@@ -1023,7 +1215,6 @@ function bindEvents(): void {
     });
   });
 
-  // Dropzone & global main drop target (add more images anytime by dropping!)
   const dropzone = document.getElementById("dropzone");
   dropzone?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).closest("button")) return;
@@ -1049,11 +1240,10 @@ function bindEvents(): void {
   document.getElementById("btn-reset-all")?.addEventListener("click", resetAll);
 
   document.getElementById("btn-sample-batch")?.addEventListener("click", async () => {
-    const files = await Promise.all(SAMPLE_MATRICES.map((s) => buildSampleFile(s.name, s.rows)));
+    const files = await Promise.all(SAMPLE_SHEETS.map((s) => buildSampleFile(s)));
     await enqueueFiles(files);
   });
 
-  // Queue strip selection & removal
   document.querySelectorAll<HTMLElement>("[data-select-item]").forEach((el) => {
     el.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("[data-remove-item]")) return;
@@ -1082,7 +1272,28 @@ function bindEvents(): void {
     await processQueue();
   });
 
-  // Workspace controls
+  document.getElementById("btn-rot-ccw")?.addEventListener("click", () => void rotateActiveItem(90));
+  document.getElementById("btn-rot-cw")?.addEventListener("click", () => void rotateActiveItem(-90));
+
+  document.getElementById("sheet-title-input")?.addEventListener("input", (e) => {
+    const active = getActiveItem();
+    if (!active) return;
+    active.sheetTitle = (e.target as HTMLInputElement).value;
+    const nameEl = document.querySelector<HTMLElement>(
+      `[data-select-item="${CSS.escape(active.id)}"] .queue-name`
+    );
+    if (nameEl) nameEl.textContent = active.sheetTitle || fileStem(active.file.name);
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-meta-idx]").forEach((inp) => {
+    const idx = Number(inp.dataset.metaIdx);
+    inp.addEventListener("input", () => {
+      const active = getActiveItem();
+      if (!active) return;
+      active.metadataLines[idx] = inp.value;
+    });
+  });
+
   document.getElementById("btn-jump-review")?.addEventListener("click", jumpToNextReviewCell);
   document.getElementById("btn-toggle-focus")?.addEventListener("click", () => {
     state.onlyReviewFocus = !state.onlyReviewFocus;
@@ -1099,12 +1310,12 @@ function bindEvents(): void {
     });
   });
 
-  document.querySelectorAll<HTMLInputElement>("input[data-edit-cell]").forEach((inp) => {
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-edit-cell]").forEach((inp) => {
     const id = inp.dataset.editCell!;
     const r = Number(inp.dataset.row);
     const c = Number(inp.dataset.col);
     inp.addEventListener("focus", () => selectCell(id, false));
-    inp.addEventListener("keydown", (e) => handleCellKeyNav(e, r, c));
+    inp.addEventListener("keydown", (e) => handleCellKeyNav(e as KeyboardEvent, r, c));
     inp.addEventListener("input", () => {
       const active = getActiveItem();
       const cell = active?.cells.find((x) => x.cell_id === id);
@@ -1127,7 +1338,7 @@ function bindEvents(): void {
 
 // Global Ctrl+V image paste appends directly to the batch
 window.addEventListener("paste", (e) => {
-  if (document.activeElement?.tagName === "INPUT") return;
+  if (document.activeElement?.tagName === "INPUT" || document.activeElement?.tagName === "TEXTAREA") return;
   const items = e.clipboardData?.items;
   if (!items) return;
   const files: File[] = [];

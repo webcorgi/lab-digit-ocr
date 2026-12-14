@@ -103,3 +103,46 @@ def test_excel_exporter_writes_numbers_highlights_and_formula_safety():
 
     ws_rev = wb["검수필요목록"]
     assert ws_rev.max_row == 4  # Header + 3 review/edited entries
+
+
+def test_excel_exporter_preserves_merged_cells_headers_and_metadata():
+    req = ExcelExportRequest(
+        filename="apple_lab_sheet.xlsx",
+        sheet_title="골든볼_2026-12-10",
+        confidence_threshold=0.95,
+        rows=3,
+        cols=3,
+        metadata_lines=["2026 사과 국내육성 신품종 이화학특성(시험)", "실험일자: 2026-12-10"],
+        detected_date="2026-12-10",
+        cells=[
+            ExcelCellInput(row=0, col=0, row_span=2, col_span=1, cell_type="header", text="Sr.", confidence=0.99),
+            ExcelCellInput(row=0, col=1, row_span=1, col_span=2, cell_type="header", text="과중 (g)", confidence=0.98),
+            ExcelCellInput(row=1, col=1, row_span=1, col_span=1, cell_type="header", text="수확일", confidence=0.97),
+            ExcelCellInput(row=1, col=2, row_span=1, col_span=1, cell_type="header", text="실험일", confidence=0.97),
+            ExcelCellInput(row=2, col=0, row_span=1, col_span=1, cell_type="number", text="1", confidence=0.99),
+            ExcelCellInput(row=2, col=1, row_span=1, col_span=1, cell_type="number", text="325.9", confidence=0.99),
+            ExcelCellInput(row=2, col=2, row_span=1, col_span=1, cell_type="number", text="319.3", confidence=0.88, needs_review=True),
+        ],
+    )
+    xlsx_bytes = build_excel_bytes(req)
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["골든볼_2026-12-10"]
+
+    # Metadata sits at row 1 & 2, table starts cleanly at row 3 col A (no fake Row 1/Col 1 headers)
+    assert ws["A1"].value == "2026 사과 국내육성 신품종 이화학특성(시험)"
+    assert ws["A2"].value == "실험일자: 2026-12-10"
+    assert ws["A3"].value == "Sr."
+    assert ws["B3"].value == "과중 (g)"
+    assert ws["B4"].value == "수확일"
+    assert ws["C4"].value == "실험일"
+    assert ws["A5"].value == 1
+    assert ws["B5"].value == 325.9
+    assert ws["C5"].value == 319.3
+    assert ws["C5"].fill.start_color.rgb.endswith("FEF3C7")
+
+    merged_ranges = {str(r) for r in ws.merged_cells.ranges}
+    assert "A1:C1" in merged_ranges
+    assert "A2:C2" in merged_ranges
+    assert "A3:A4" in merged_ranges
+    assert "B3:C3" in merged_ranges
+

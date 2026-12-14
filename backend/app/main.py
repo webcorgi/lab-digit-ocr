@@ -1,9 +1,8 @@
-"""Stage 2: FastAPI CPU-Only Handwritten Digit OCR -> Excel (.xlsx) Service."""
+"""Stage 2: FastAPI CPU-Only Handwritten Lab Table OCR -> Excel (.xlsx) Service."""
 
 from __future__ import annotations
 
 import re
-from typing import Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -25,6 +24,8 @@ from app.schemas import (
     FeedbackBatchResponse,
     HealthResponse,
     RecognitionResponse,
+    RecognizeMode,
+    RotationOption,
 )
 
 
@@ -45,10 +46,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     app = FastAPI(
         title=cfg.app_name,
-        version="1.0.0",
+        version="2.0.0",
         description=(
-            "Ultra-lightweight CPU-only ONNX handwritten numeric recognition API "
-            "(YOLO11 + PARSeq/DigitCRNN) with Excel (.xlsx) export and Active Learning feedback."
+            "Ultra-lightweight CPU-only ONNX lab datasheet OCR API "
+            "(Auto-Orientation + Adaptive Merged Table + Hybrid Korean PP-OCRv5 & PARSeq-Tiny) "
+            "with multi-sheet Excel (.xlsx) export and Active Learning feedback."
         ),
     )
 
@@ -93,12 +95,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         al_count = al_store.count_samples()
+        det_mode = (
+            "yolo11_onnx"
+            if engine.detector_loaded
+            else ("adaptive_table" if engine.korean_ocr_loaded else "grid_fallback")
+        )
         return HealthResponse(
             status="ok" if engine.recognizer_loaded else "models_missing",
             detector_loaded=engine.detector_loaded,
-            detector_mode="yolo11_onnx" if engine.detector_loaded else "grid_fallback",
+            detector_mode=det_mode,
             recognizer_loaded=engine.recognizer_loaded,
             recognizer_architecture=engine.recognizer_architecture if engine.recognizer_loaded else None,
+            doc_ori_loaded=engine.doc_ori_loaded,
+            text_det_loaded=engine.text_det_loaded,
+            korean_ocr_loaded=engine.korean_ocr_loaded,
             allowed_chars=ALLOWED_CHARS,
             confidence_threshold=cfg.confidence_threshold,
             active_learning_samples=al_count,
@@ -108,7 +118,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/recognize", response_model=RecognitionResponse)
     async def recognize(
         file: UploadFile = File(...),
-        mode: Literal["table", "single_sequence", "grid"] = Form("table"),
+        mode: RecognizeMode = Form("table"),
+        rotation: RotationOption = Form("auto"),
         confidence_threshold: float | None = Form(None),
     ) -> RecognitionResponse:
         if confidence_threshold is not None and not (0.0 <= confidence_threshold <= 1.0):
@@ -119,6 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return engine.recognize_image(
                 image=image,
                 mode=mode,
+                rotation=rotation,
                 confidence_threshold=confidence_threshold,
             )
         except ModelNotReadyError as exc:
@@ -157,7 +169,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/recognize-to-xlsx")
     async def recognize_to_xlsx(
         file: UploadFile = File(...),
-        mode: Literal["table", "single_sequence", "grid"] = Query("table"),
+        mode: RecognizeMode = Query("table"),
+        rotation: RotationOption = Query("auto"),
         confidence_threshold: float | None = Query(None, ge=0.0, le=1.0),
     ) -> Response:
         """One-shot endpoint: upload image -> ONNX recognition -> direct `.xlsx` download."""
@@ -166,6 +179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = engine.recognize_image(
                 image=image,
                 mode=mode,
+                rotation=rotation,
                 confidence_threshold=confidence_threshold,
                 include_all_crops=False,
             )
@@ -174,13 +188,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         export_req = ExcelExportRequest(
             filename="lab_handwriting_result.xlsx",
+            sheet_title=result.sheet_title_suggestion or "인식결과",
             confidence_threshold=result.confidence_threshold,
             rows=result.rows,
             cols=result.cols,
+            metadata_lines=result.metadata_lines,
+            detected_date=result.detected_date,
             cells=[
                 ExcelCellInput(
                     row=c.row,
                     col=c.col,
+                    row_span=c.row_span,
+                    col_span=c.col_span,
+                    cell_type=c.cell_type,
                     text=c.text,
                     confidence=c.confidence,
                     needs_review=c.needs_review,

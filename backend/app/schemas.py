@@ -5,13 +5,20 @@ from __future__ import annotations
 from typing import Literal
 from pydantic import BaseModel, Field
 
+CellType = Literal["header", "metadata", "number", "text", "date", "empty"]
+RotationOption = Literal["auto", "0", "90", "180", "270"]
+RecognizeMode = Literal["table", "digits_only", "single_sequence", "grid"]
+
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "models_missing"]
     detector_loaded: bool
-    detector_mode: Literal["yolo11_onnx", "grid_fallback"]
+    detector_mode: Literal["yolo11_onnx", "adaptive_table", "grid_fallback"]
     recognizer_loaded: bool
     recognizer_architecture: str | None = None
+    doc_ori_loaded: bool = False
+    text_det_loaded: bool = False
+    korean_ocr_loaded: bool = False
     allowed_chars: str
     confidence_threshold: float
     active_learning_samples: int
@@ -22,6 +29,9 @@ class CellResult(BaseModel):
     cell_id: str
     row: int = Field(ge=0)
     col: int = Field(ge=0)
+    row_span: int = Field(default=1, ge=1)
+    col_span: int = Field(default=1, ge=1)
+    cell_type: CellType = "number"
     bbox: list[int] = Field(min_length=4, max_length=4, description="[x1, y1, x2, y2] pixel coordinates")
     text: str
     numeric_value: float | int | None = None
@@ -39,8 +49,15 @@ class RecognitionResponse(BaseModel):
     image_height: int
     rows: int
     cols: int
-    detector_used: Literal["yolo11_onnx", "grid_fallback", "single_sequence"]
+    detector_used: Literal["yolo11_onnx", "adaptive_table", "text_det_grid", "grid_fallback", "single_sequence"]
     recognizer_architecture: str
+    mode_used: str = "table"
+    applied_rotation: int = 0
+    deskew_angle: float = 0.0
+    metadata_lines: list[str] = Field(default_factory=list)
+    detected_date: str | None = None
+    sheet_title_suggestion: str | None = None
+    upright_image_base64: str | None = None
     confidence_threshold: float
     total_cells: int
     low_confidence_count: int
@@ -52,6 +69,9 @@ class RecognitionResponse(BaseModel):
 class ExcelCellInput(BaseModel):
     row: int = Field(ge=0)
     col: int = Field(ge=0)
+    row_span: int = Field(default=1, ge=1)
+    col_span: int = Field(default=1, ge=1)
+    cell_type: CellType = "text"
     text: str
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     needs_review: bool = False
@@ -65,6 +85,9 @@ class ExcelExportRequest(BaseModel):
     confidence_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
     rows: int = Field(ge=0, le=500)
     cols: int = Field(ge=0, le=100)
+    metadata_lines: list[str] = Field(default_factory=list)
+    detected_date: str | None = None
+    include_axis_headers: bool | None = None
     cells: list[ExcelCellInput]
 
 
@@ -74,6 +97,9 @@ class ExcelSheetInput(BaseModel):
     confidence_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
     rows: int = Field(ge=0, le=500)
     cols: int = Field(ge=0, le=100)
+    metadata_lines: list[str] = Field(default_factory=list)
+    detected_date: str | None = None
+    include_axis_headers: bool | None = None
     cells: list[ExcelCellInput]
 
 

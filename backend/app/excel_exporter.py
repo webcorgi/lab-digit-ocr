@@ -1,4 +1,4 @@
-"""Excel (.xlsx) Exporter using openpyxl with single & multi-sheet batch export."""
+"""Excel (.xlsx) Exporter using openpyxl with merged cells, metadata, and multi-sheet batch export."""
 
 from __future__ import annotations
 
@@ -15,16 +15,22 @@ from app.schemas import ExcelBatchExportRequest, ExcelCellInput, ExcelExportRequ
 
 # Styles
 _HEADER_FILL = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-_HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+_HEADER_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="FFFFFF")
+_TABLE_HEADER_FILL = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+_TABLE_HEADER_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="0F172A")
+_META_FILL = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+_META_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="334155")
 _WARN_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
-_WARN_FONT = Font(name="Calibri", size=11, bold=True, color="92400E")
+_WARN_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="92400E")
 _EDITED_FILL = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
-_EDITED_FONT = Font(name="Calibri", size=11, bold=False, color="1E40AF")
-_DEFAULT_FONT = Font(name="Calibri", size=11, color="0F172A")
+_EDITED_FONT = Font(name="Malgun Gothic", size=10, bold=False, color="1E40AF")
+_DEFAULT_FONT = Font(name="Malgun Gothic", size=10, color="0F172A")
 
 _THIN_SIDE = Side(style="thin", color="CBD5E1")
+_DARK_SIDE = Side(style="thin", color="94A3B8")
 _WARN_SIDE = Side(style="medium", color="D97706")
 _CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
+_HEADER_BORDER = Border(left=_DARK_SIDE, right=_DARK_SIDE, top=_DARK_SIDE, bottom=_DARK_SIDE)
 _WARN_BORDER = Border(left=_WARN_SIDE, right=_WARN_SIDE, top=_WARN_SIDE, bottom=_WARN_SIDE)
 
 _FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r")
@@ -36,6 +42,20 @@ def _safe_excel_text(value: str) -> str:
     if stripped.startswith(_FORMULA_PREFIXES):
         return f"'{stripped}"
     return stripped
+
+
+def _display_width(text: str) -> int:
+    """Approximate visual column width accounting for full-width Korean CJK characters."""
+    if not text:
+        return 0
+    longest = 0
+    for line in text.splitlines():
+        w = 0
+        for ch in line:
+            w += 2 if ord(ch) > 127 else 1
+        if w > longest:
+            longest = w
+    return longest
 
 
 def _sanitize_sheet_title(title: str, used_titles: set[str] | None = None) -> str:
@@ -54,6 +74,21 @@ def _sanitize_sheet_title(title: str, used_titles: set[str] | None = None) -> st
     return candidate
 
 
+def _should_use_axis_headers(
+    cells: list[ExcelCellInput],
+    metadata_lines: list[str],
+    include_axis_headers: bool | None,
+) -> bool:
+    if include_axis_headers is not None:
+        return include_axis_headers
+    if metadata_lines:
+        return False
+    for c in cells:
+        if c.row_span > 1 or c.col_span > 1 or c.cell_type in ("header", "metadata", "date", "empty"):
+            return False
+    return True
+
+
 def _populate_data_sheet(
     ws,
     rows: int,
@@ -61,56 +96,143 @@ def _populate_data_sheet(
     cells: list[ExcelCellInput],
     confidence_threshold: float,
     sheet_label: str,
+    metadata_lines: list[str] | None = None,
+    detected_date: str | None = None,
+    include_axis_headers: bool | None = None,
 ) -> list[tuple[str, int, int, str, str, float, str, str]]:
-    """Fill a worksheet with numeric values, warning highlights, and return review rows."""
-    ws.freeze_panes = "B2"
+    """Fill a worksheet preserving merged cells, Korean headers, dates, numbers, and review highlights."""
+    meta = [m.strip() for m in (metadata_lines or []) if m and m.strip()]
+    use_axis = _should_use_axis_headers(cells, meta, include_axis_headers)
 
-    max_row = max(rows, max((c.row + 1 for c in cells), default=0))
-    max_col = max(cols, max((c.col + 1 for c in cells), default=0))
-
-    corner = ws.cell(row=1, column=1, value="행 \\ 열")
-    corner.fill = _HEADER_FILL
-    corner.font = _HEADER_FONT
-    corner.alignment = Alignment(horizontal="center", vertical="center")
-    corner.border = _CELL_BORDER
-
-    for c in range(max_col):
-        hdr = ws.cell(row=1, column=c + 2, value=f"Col {c + 1}")
-        hdr.fill = _HEADER_FILL
-        hdr.font = _HEADER_FONT
-        hdr.alignment = Alignment(horizontal="center", vertical="center")
-        hdr.border = _CELL_BORDER
-
-    for r in range(max_row):
-        rh = ws.cell(row=r + 2, column=1, value=f"Row {r + 1}")
-        rh.fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
-        rh.font = Font(name="Calibri", size=10, bold=True, color="334155")
-        rh.alignment = Alignment(horizontal="center", vertical="center")
-        rh.border = _CELL_BORDER
+    max_row = max(rows, max((c.row + max(1, c.row_span) for c in cells), default=0))
+    max_col = max(cols, max((c.col + max(1, c.col_span) for c in cells), default=0))
 
     review_rows: list[tuple[str, int, int, str, str, float, str, str]] = []
-    col_widths: dict[int, int] = {1: 10}
+    col_widths: dict[int, int] = {}
 
-    for cell_data in cells:
-        excel_r = cell_data.row + 2
-        excel_c = cell_data.col + 2
-        xl_cell = ws.cell(row=excel_r, column=excel_c)
+    if use_axis:
+        ws.freeze_panes = "B2"
+        row_offset = 2
+        col_offset = 2
+        col_widths[1] = 10
 
-        numeric_val = parse_numeric_value(cell_data.text)
-        if numeric_val is not None:
+        corner = ws.cell(row=1, column=1, value="행 \\ 열")
+        corner.fill = _HEADER_FILL
+        corner.font = _HEADER_FONT
+        corner.alignment = Alignment(horizontal="center", vertical="center")
+        corner.border = _CELL_BORDER
+
+        for c in range(max_col):
+            hdr = ws.cell(row=1, column=c + 2, value=f"Col {c + 1}")
+            hdr.fill = _HEADER_FILL
+            hdr.font = _HEADER_FONT
+            hdr.alignment = Alignment(horizontal="center", vertical="center")
+            hdr.border = _CELL_BORDER
+
+        for r in range(max_row):
+            rh = ws.cell(row=r + 2, column=1, value=f"Row {r + 1}")
+            rh.fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+            rh.font = Font(name="Malgun Gothic", size=10, bold=True, color="334155")
+            rh.alignment = Alignment(horizontal="center", vertical="center")
+            rh.border = _CELL_BORDER
+    else:
+        # Exact table mirror mode: metadata banner on top, real table starting at column A
+        current_row = 1
+        span_cols = max(1, max_col)
+        for line in meta:
+            cell = ws.cell(row=current_row, column=1, value=_safe_excel_text(line))
+            cell.fill = _META_FILL
+            cell.font = _META_FONT
+            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            for cc in range(1, span_cols + 1):
+                mc = ws.cell(row=current_row, column=cc)
+                mc.fill = _META_FILL
+                mc.border = _CELL_BORDER
+            if span_cols > 1:
+                ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=span_cols)
+            ws.row_dimensions[current_row].height = 20
+            current_row += 1
+
+        if detected_date and not any(detected_date in line for line in meta):
+            # Only append detected date banner if not already present inside table cells or metadata
+            has_date_in_cells = any(
+                detected_date in c.text or c.cell_type == "date" for c in cells
+            )
+            if not has_date_in_cells:
+                dcell = ws.cell(row=current_row, column=1, value=f"인식된 날짜: {detected_date}")
+                dcell.fill = _META_FILL
+                dcell.font = _META_FONT
+                dcell.alignment = Alignment(horizontal="left", vertical="center")
+                if span_cols > 1:
+                    ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=span_cols)
+                current_row += 1
+
+        row_offset = current_row
+        col_offset = 1
+
+    occupied: set[tuple[int, int]] = set()
+    sorted_cells = sorted(cells, key=lambda c: (c.row, c.col))
+
+    for cell_data in sorted_cells:
+        r1 = cell_data.row + row_offset
+        c1 = cell_data.col + col_offset
+        r_span = max(1, cell_data.row_span)
+        c_span = max(1, cell_data.col_span)
+        r2 = r1 + r_span - 1
+        c2 = c1 + c_span - 1
+
+        if (r1, c1) in occupied:
+            continue
+
+        # Clamp spans if any covered cell already belongs to an earlier merge
+        can_merge = True
+        for rr in range(r1, r2 + 1):
+            for cc in range(c1, c2 + 1):
+                if (rr, cc) in occupied:
+                    can_merge = False
+                    break
+            if not can_merge:
+                break
+        if not can_merge:
+            r2, c2 = r1, c1
+
+        for rr in range(r1, r2 + 1):
+            for cc in range(c1, c2 + 1):
+                occupied.add((rr, cc))
+
+        xl_cell = ws.cell(row=r1, column=c1)
+        clean_text = cell_data.text.strip()
+        is_header_like = cell_data.cell_type in ("header", "metadata")
+
+        numeric_val = (
+            parse_numeric_value(clean_text)
+            if (clean_text and cell_data.cell_type not in ("date", "metadata"))
+            else None
+        )
+
+        if numeric_val is not None and not (is_header_like and ("\n" in clean_text or " " in clean_text)):
             xl_cell.value = numeric_val
             xl_cell.number_format = "#,##0.####" if isinstance(numeric_val, float) else "#,##0"
-            xl_cell.alignment = Alignment(horizontal="right", vertical="center")
+            horiz = "center" if is_header_like else "right"
+            xl_cell.alignment = Alignment(horizontal=horiz, vertical="center")
         else:
-            xl_cell.value = _safe_excel_text(cell_data.text)
-            xl_cell.alignment = Alignment(horizontal="center", vertical="center")
+            xl_cell.value = _safe_excel_text(cell_data.text) if clean_text else None
+            horiz = "left" if (cell_data.cell_type == "metadata" or c_span >= 4) else "center"
+            xl_cell.alignment = Alignment(horizontal=horiz, vertical="center", wrap_text=True)
 
-        is_low_conf = cell_data.needs_review or (cell_data.confidence < confidence_threshold)
+        is_blank = clean_text == "" or cell_data.cell_type == "empty"
+        is_low_conf = (not is_blank) and (
+            cell_data.needs_review
+            or (not is_header_like and cell_data.confidence < confidence_threshold)
+        )
+
+        cell_fill = None
+        cell_border = _CELL_BORDER
 
         if cell_data.edited:
-            xl_cell.fill = _EDITED_FILL
+            cell_fill = _EDITED_FILL
             xl_cell.font = _EDITED_FONT
-            xl_cell.border = _CELL_BORDER
+            cell_border = _CELL_BORDER
             xl_cell.comment = Comment(
                 f"사용자 수정됨\n원본 인식값: {cell_data.original_text or '-'}\n원본 신뢰도: {cell_data.confidence * 100:.1f}%",
                 "LabDigitOCR",
@@ -127,10 +249,14 @@ def _populate_data_sheet(
                     "Y",
                 )
             )
+        elif is_header_like:
+            cell_fill = _META_FILL if cell_data.cell_type == "metadata" else _TABLE_HEADER_FILL
+            xl_cell.font = _META_FONT if cell_data.cell_type == "metadata" else _TABLE_HEADER_FONT
+            cell_border = _HEADER_BORDER
         elif is_low_conf:
-            xl_cell.fill = _WARN_FILL
+            cell_fill = _WARN_FILL
             xl_cell.font = _WARN_FONT
-            xl_cell.border = _WARN_BORDER
+            cell_border = _WARN_BORDER
             xl_cell.comment = Comment(
                 f"신뢰도 낮음 ({cell_data.confidence * 100:.1f}% < {confidence_threshold * 100:.0f}%)\n육안 검수가 필요합니다.",
                 "LabDigitOCR",
@@ -149,12 +275,40 @@ def _populate_data_sheet(
             )
         else:
             xl_cell.font = _DEFAULT_FONT
-            xl_cell.border = _CELL_BORDER
+            cell_border = _CELL_BORDER
 
-        col_widths[excel_c] = max(col_widths.get(excel_c, 12), len(cell_data.text) + 4)
+        # Apply borders & fills to every cell in merged rectangle before merging
+        for rr in range(r1, r2 + 1):
+            for cc in range(c1, c2 + 1):
+                mc = ws.cell(row=rr, column=cc)
+                mc.border = cell_border
+                if cell_fill is not None:
+                    mc.fill = cell_fill
 
-    for col_idx, width in col_widths.items():
-        ws.column_dimensions[get_column_letter(col_idx)].width = min(28, max(12, width))
+        if r2 > r1 or c2 > c1:
+            ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
+
+        # Row height for multi-line wrapped cells
+        line_count = max(1, len(clean_text.splitlines()))
+        if line_count > 1 and r1 == r2:
+            cur_h = ws.row_dimensions[r1].height or 18
+            ws.row_dimensions[r1].height = max(cur_h, min(90, line_count * 16 + 6))
+
+        # Track column width (only for single-column or narrow 2-column cells so wide banners don't distort col A)
+        if c_span <= 2:
+            per_col_w = int((_display_width(clean_text) + 3) / c_span)
+            for cc in range(c1, c2 + 1):
+                col_widths[cc] = max(col_widths.get(cc, 8), per_col_w)
+
+    # Ensure every cell in grid range gets thin borders (including empty unemitted grid slots)
+    for r in range(row_offset, row_offset + max_row):
+        for c in range(col_offset, col_offset + max_col):
+            if (r, c) not in occupied:
+                ws.cell(row=r, column=c).border = _CELL_BORDER
+
+    for col_idx in range(1, col_offset + max_col):
+        width = col_widths.get(col_idx, 10)
+        ws.column_dimensions[get_column_letter(col_idx)].width = min(28, max(8, width))
 
     return review_rows
 
@@ -204,14 +358,14 @@ def _append_review_sheet(
             column=1,
             value=f"모든 셀이 신뢰도 기준({threshold_pct}%) 이상입니다.",
         )
-        ok_cell.font = Font(name="Calibri", size=11, italic=True, color="15803D")
+        ok_cell.font = Font(name="Malgun Gothic", size=10, italic=True, color="15803D")
 
     for col_idx, width in enumerate(widths, start=1):
         ws_rev.column_dimensions[get_column_letter(col_idx)].width = width
 
 
 def build_excel_bytes(payload: ExcelExportRequest) -> bytes:
-    """Build a two-sheet `.xlsx` workbook: `인식결과` (numeric grid) + `검수필요목록`."""
+    """Build a two-sheet `.xlsx` workbook: `인식결과` (faithful table) + `검수필요목록`."""
     wb = Workbook()
     ws = wb.active
     title = _sanitize_sheet_title(payload.sheet_title)
@@ -224,6 +378,9 @@ def build_excel_bytes(payload: ExcelExportRequest) -> bytes:
         cells=payload.cells,
         confidence_threshold=payload.confidence_threshold,
         sheet_label=title,
+        metadata_lines=payload.metadata_lines,
+        detected_date=payload.detected_date,
+        include_axis_headers=payload.include_axis_headers,
     )
     _append_review_sheet(
         wb=wb,
@@ -246,8 +403,8 @@ def build_batch_excel_bytes(payload: ExcelBatchExportRequest) -> bytes:
     for idx, sheet in enumerate(payload.sheets):
         ws = wb.active if idx == 0 else wb.create_sheet()
         raw_title = sheet.sheet_title or sheet.source_filename or f"Sheet_{idx + 1}"
-        # Strip file extension for cleaner tab names
-        raw_title = re.sub(r"\.[^.]+$", "", raw_title)
+        # Strip image file extension for cleaner tab names
+        raw_title = re.sub(r"\.(png|jpe?g|webp|bmp|tiff?)$", "", raw_title, flags=re.IGNORECASE)
         safe_title = _sanitize_sheet_title(raw_title, used_titles=used_titles)
         ws.title = safe_title
 
@@ -258,6 +415,9 @@ def build_batch_excel_bytes(payload: ExcelBatchExportRequest) -> bytes:
             cells=sheet.cells,
             confidence_threshold=sheet.confidence_threshold,
             sheet_label=safe_title,
+            metadata_lines=sheet.metadata_lines,
+            detected_date=sheet.detected_date,
+            include_axis_headers=sheet.include_axis_headers,
         )
         all_review_rows.extend(review_rows)
 

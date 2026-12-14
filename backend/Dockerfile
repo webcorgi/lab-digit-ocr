@@ -1,6 +1,6 @@
 # ==============================================================================
 # Lightweight CPU-Only Dockerfile for Google Cloud Run ($0 Free Tier)
-# Target total image size: < 0.5 GB (~280-340 MB uncompressed, ~110 MB compressed)
+# Target total image size: < 0.5 GB (~480 MB unpacked, ~135 MB compressed)
 # ==============================================================================
 FROM python:3.11-slim
 
@@ -14,6 +14,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Create non-root user first so COPY --chown avoids duplicating the models layer
+RUN useradd --create-home --shell /bin/sh appuser \
+    && mkdir -p /tmp/active_learning_data \
+    && chown -R appuser:appuser /app /tmp/active_learning_data
+
 # Install minimal runtime Python packages without build bloat or pip cache
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
@@ -21,14 +26,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && find /usr/local/lib/python3.11/site-packages -type d -name "tests" -exec rm -rf {} + \
     && rm -rf /root/.cache/pip
 
-# Copy application source and ONNX model artifacts only
-COPY app ./app
-COPY models ./models
+# Copy application source and lightweight ONNX models with appuser ownership directly
+COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser models ./models
 
-# Run as non-root user for Cloud Run security best practices
-RUN useradd --create-home --shell /bin/sh appuser \
-    && mkdir -p /tmp/active_learning_data \
-    && chown -R appuser:appuser /app /tmp/active_learning_data
 USER appuser
 
 EXPOSE 8080

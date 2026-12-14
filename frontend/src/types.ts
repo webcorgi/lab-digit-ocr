@@ -1,11 +1,16 @@
-export type RecognitionMode = "table" | "grid" | "single_sequence";
+export type RecognitionMode = "table" | "digits_only" | "single_sequence" | "grid";
+export type RotationOption = "auto" | "0" | "90" | "180" | "270";
+export type CellType = "header" | "metadata" | "number" | "text" | "date" | "empty";
 
 export interface HealthResponse {
   status: "ok" | "models_missing";
   detector_loaded: boolean;
-  detector_mode: "yolo11_onnx" | "grid_fallback";
+  detector_mode: "yolo11_onnx" | "adaptive_table" | "grid_fallback";
   recognizer_loaded: boolean;
   recognizer_architecture: string | null;
+  doc_ori_loaded?: boolean;
+  text_det_loaded?: boolean;
+  korean_ocr_loaded?: boolean;
   allowed_chars: string;
   confidence_threshold: number;
   active_learning_samples: number;
@@ -16,6 +21,9 @@ export interface CellResult {
   cell_id: string;
   row: number;
   col: number;
+  row_span: number;
+  col_span: number;
+  cell_type: CellType;
   bbox: [number, number, number, number];
   text: string;
   numeric_value: number | null;
@@ -33,8 +41,15 @@ export interface RecognitionResponse {
   image_height: number;
   rows: number;
   cols: number;
-  detector_used: "yolo11_onnx" | "grid_fallback" | "single_sequence";
+  detector_used: "yolo11_onnx" | "adaptive_table" | "text_det_grid" | "grid_fallback" | "single_sequence";
   recognizer_architecture: string;
+  mode_used: string;
+  applied_rotation: number;
+  deskew_angle: number;
+  metadata_lines: string[];
+  detected_date: string | null;
+  sheet_title_suggestion: string | null;
+  upright_image_base64: string | null;
   confidence_threshold: number;
   total_cells: number;
   low_confidence_count: number;

@@ -30,5 +30,20 @@
     "quantized_int8": true,
     "confidence_threshold": 0.95,
     "updated_at": "2026-12-12T16:14:19.103235+00:00"
+  },
+  "doc_ori": {
+    "filename": "doc_ori.onnx",
+    "architecture": "PP-LCNet_x1_0_doc_ori",
+    "angles_cw": [0, 90, 180, 270]
+  },
+  "text_det": {
+    "filename": "text_det.onnx",
+    "architecture": "ch_PP-OCRv5_mobile_det"
+  },
+  "korean_rec": {
+    "filename": "korean_rec.onnx",
+    "dict_filename": "korean_dict.txt",
+    "architecture": "korean_PP-OCRv5_mobile_rec",
+    "input_height": 48
   }
 }

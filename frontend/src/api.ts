@@ -4,6 +4,7 @@ import type {
   HealthResponse,
   RecognitionMode,
   RecognitionResponse,
+  RotationOption,
 } from "./types";
 
 const DEFAULT_API_BASE = (
@@ -38,11 +39,13 @@ export async function recognizeImage(
   apiBaseUrl: string,
   file: File,
   mode: RecognitionMode,
-  confidenceThreshold: number
+  confidenceThreshold: number,
+  rotation: RotationOption = "auto"
 ): Promise<RecognitionResponse> {
   const form = new FormData();
   form.append("file", file);
   form.append("mode", mode);
+  form.append("rotation", rotation);
   form.append("confidence_threshold", confidenceThreshold.toFixed(2));
 
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/recognize`, {
@@ -64,13 +67,32 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
+function serializeCells(cells: CellResult[]) {
+  return cells.map((c) => ({
+    row: c.row,
+    col: c.col,
+    row_span: c.row_span ?? 1,
+    col_span: c.col_span ?? 1,
+    cell_type: c.cell_type ?? "text",
+    text: c.text,
+    confidence: c.confidence,
+    needs_review: c.needs_review,
+    edited: c.edited,
+    original_text: c.original_text,
+  }));
+}
+
 export async function downloadExcel(
   apiBaseUrl: string,
   params: {
     filename: string;
+    sheetTitle?: string;
     rows: number;
     cols: number;
     confidenceThreshold: number;
+    metadataLines?: string[];
+    detectedDate?: string | null;
+    includeAxisHeaders?: boolean;
     cells: CellResult[];
   }
 ): Promise<void> {
@@ -79,18 +101,14 @@ export async function downloadExcel(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       filename: params.filename,
+      sheet_title: params.sheetTitle || "인식결과",
       rows: params.rows,
       cols: params.cols,
       confidence_threshold: params.confidenceThreshold,
-      cells: params.cells.map((c) => ({
-        row: c.row,
-        col: c.col,
-        text: c.text,
-        confidence: c.confidence,
-        needs_review: c.needs_review,
-        edited: c.edited,
-        original_text: c.original_text,
-      })),
+      metadata_lines: params.metadataLines ?? [],
+      detected_date: params.detectedDate ?? null,
+      include_axis_headers: params.includeAxisHeaders ?? null,
+      cells: serializeCells(params.cells),
     }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res));
@@ -107,6 +125,9 @@ export async function downloadBatchExcel(
       rows: number;
       cols: number;
       confidenceThreshold: number;
+      metadataLines?: string[];
+      detectedDate?: string | null;
+      includeAxisHeaders?: boolean;
       cells: CellResult[];
     }>;
   }
@@ -122,15 +143,10 @@ export async function downloadBatchExcel(
         rows: s.rows,
         cols: s.cols,
         confidence_threshold: s.confidenceThreshold,
-        cells: s.cells.map((c) => ({
-          row: c.row,
-          col: c.col,
-          text: c.text,
-          confidence: c.confidence,
-          needs_review: c.needs_review,
-          edited: c.edited,
-          original_text: c.original_text,
-        })),
+        metadata_lines: s.metadataLines ?? [],
+        detected_date: s.detectedDate ?? null,
+        include_axis_headers: s.includeAxisHeaders ?? null,
+        cells: serializeCells(s.cells),
       })),
     }),
   });

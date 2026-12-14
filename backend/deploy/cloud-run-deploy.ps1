@@ -51,8 +51,8 @@ gcloud run deploy $ServiceName `
     --cpu=1 `
     --memory=1Gi `
     --concurrency=10 `
-    --timeout=60 `
-    --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@ALLOWED_ORIGINS=$AllowedOrigins"
+    --timeout=180 `
+    --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=$AllowedOrigins"
 if ($LASTEXITCODE -ne 0) { throw "Cloud Run deploy failed." }
 
 $ServiceUrl = gcloud run services describe $ServiceName --project=$ProjectId --region=$Region --format="value(status.url)"

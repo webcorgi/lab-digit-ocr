@@ -34,7 +34,7 @@ def get_settings() -> Settings:
         active_learning_dir=Path(os.getenv("ACTIVE_LEARNING_DIR", str(default_al))),
         confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.95")),
         max_upload_bytes=int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024,
-        max_cells_per_image=int(os.getenv("MAX_CELLS_PER_IMAGE", "300")),
+        max_cells_per_image=int(os.getenv("MAX_CELLS_PER_IMAGE", "800")),
         allowed_origins=_parse_origins(
             os.getenv(
                 "ALLOWED_ORIGINS",
