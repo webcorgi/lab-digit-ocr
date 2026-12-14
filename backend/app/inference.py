@@ -50,8 +50,8 @@ from app.table_structure import (
     cell_has_ink,
     detect_adaptive_table_with_merges,
     extract_date_from_texts,
-    fine_deskew,
     is_vertical_arrow_only,
+    rectify_keystone_and_deskew,
     suggest_sheet_title,
 )
 
@@ -410,14 +410,15 @@ class LabDigitOCREngine:
                 image = image.rotate(deg, expand=True)
                 applied_rotation = deg
 
-        # 2. Fine Deskew (-3..+3 deg) on real full-page scans
+        # 2. Fine Deskew (-3..+3 deg) + Camera Perspective Keystone Unwarp on real scans/photos
         deskew_angle = 0.0
+        keystone_applied = 0.0
         if mode in ("table", "digits_only") and min(image.size) >= 120 and (self.korean_ocr_loaded or self.doc_ori_loaded):
-            image, deskew_angle = fine_deskew(image)
+            image, deskew_angle, keystone_applied = rectify_keystone_and_deskew(image)
 
         upright_b64 = (
             _encode_upright_preview(image)
-            if (applied_rotation != 0 or abs(deskew_angle) > 0.01 or self.korean_ocr_loaded)
+            if (applied_rotation != 0 or abs(deskew_angle) > 0.01 or abs(keystone_applied) > 0.001 or self.korean_ocr_loaded)
             else None
         )
 
@@ -582,8 +583,8 @@ class LabDigitOCREngine:
                         multiline_acc.setdefault(r_idx, {}).setdefault(l_idx, []).append((txt, c_confs))
 
         # ---- Stage C: Run ONE batched PARSeq-Tiny pass (digits_only + hybrid numeric rescue) ----
-        parseq_needed_indices: list[int] = list(digits_only_indices)
-        header_row_limit = 2 if grid_rows >= 5 else 0
+        parseq_candidates: list[tuple[float, int]] = []
+        header_row_limit = 1 if grid_rows >= 5 else 0
 
         for idx, reg in enumerate(regions):
             if cell_state[idx] != "single_korean":
@@ -597,7 +598,6 @@ class LabDigitOCREngine:
             if extract_date_from_texts([k_text]):
                 continue
             n_hangul = len(_HANGUL_RE.findall(k_text))
-            n_latin = len(_LATIN_RE.findall(k_text))
             n_digits = len(_DIGIT_RE.findall(k_text))
             k_compact = k_text.replace(" ", "")
             k_num = parse_numeric_value(k_compact)
@@ -608,9 +608,15 @@ class LabDigitOCREngine:
             # Clean numeric reading already confident -> skip slower PARSeq pass
             if k_num is not None and k_conf >= 0.72:
                 continue
-            # Ambiguous / very low confidence / corrupted numeric ('6/35', 'Z.26', '1.n9', '(315', 'ㅇ') -> PARSeq rescue!
-            if k_num is None or k_conf < 0.72:
-                parseq_needed_indices.append(idx)
+            # Prioritize non-numeric corruptions first (priority 0.0..0.5), then lowest-conf numeric cells
+            priority = (k_conf * 0.5) if k_num is None else (0.5 + k_conf * 0.5)
+            parseq_candidates.append((priority, idx))
+
+        # Cap PARSeq rescue pass to keep worst-case CPU latency comfortably under ~20s even on huge blurry sheets
+        parseq_candidates.sort(key=lambda x: x[0])
+        parseq_needed_indices: list[int] = list(digits_only_indices) + [
+            idx for _, idx in parseq_candidates[:85]
+        ]
 
         parseq_out: dict[int, tuple[str, float, list[float]]] = {}
         if parseq_needed_indices:

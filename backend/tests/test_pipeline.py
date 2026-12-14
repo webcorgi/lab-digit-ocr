@@ -146,3 +146,44 @@ def test_excel_exporter_preserves_merged_cells_headers_and_metadata():
     assert "A3:A4" in merged_ranges
     assert "B3:C3" in merged_ranges
 
+
+def test_keystone_rectification_recovers_perspective_trapezoid_table():
+    from PIL import Image, ImageDraw
+    from app.table_structure import (
+        _solve_perspective_coeffs,
+        detect_adaptive_table_with_merges,
+        rectify_keystone_and_deskew,
+    )
+
+    # Create a crisp 8x6 ruled table at high smartphone-like resolution (1400x900)
+    w, h = 1400, 900
+    img = Image.new("RGB", (w, h), (242, 242, 242))
+    draw = ImageDraw.Draw(img)
+    x0, y0, x1, y1 = 120, 120, 1280, 780
+    rows, cols = 8, 6
+    for r in range(rows + 1):
+        y = int(y0 + r * (y1 - y0) / rows)
+        draw.line([(x0, y), (x1, y)], fill=(30, 30, 30), width=3)
+    for c in range(cols + 1):
+        x = int(x0 + c * (x1 - x0) / cols)
+        draw.line([(x, y0), (x, y1)], fill=(30, 30, 30), width=3)
+
+    # Warp with camera trapezoid perspective (~4% keystone)
+    dst = [(0.0, 0.0), (w - 1.0, 0.0), (w - 1.0, h - 1.0), (0.0, h - 1.0)]
+    src = [(-w * 0.035, 0.0), (w * 1.035, 0.0), (w * 0.965, h - 1.0), (w * 0.035, h - 1.0)]
+    warped = img.transform(
+        (w, h),
+        Image.Transform.PERSPECTIVE,
+        _solve_perspective_coeffs(dst, src),
+        resample=Image.Resampling.BICUBIC,
+        fillcolor=(242, 242, 242),
+    )
+
+    fixed, _, k = rectify_keystone_and_deskew(warped)
+    assert abs(k) >= 0.02
+    regions, _, (n_rows, n_cols) = detect_adaptive_table_with_merges(fixed)
+    assert n_rows == rows
+    assert n_cols == cols
+    assert len(regions) == rows * cols
+
+

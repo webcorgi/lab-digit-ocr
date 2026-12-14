@@ -1,8 +1,11 @@
-"""Adaptive table grid detection with merged-cell recovery, deskew, and metadata parsing.
+"""Adaptive table grid detection with camera perspective rectification, merged-cell recovery, and metadata parsing.
 
 Pure Pillow + NumPy implementation (zero OpenCV dependency to stay < 0.5 GB on Cloud Run).
-Handles real-world lab datasheets with gray-shaded columns, uneven lighting, scanner edges,
-hand-drawn vertical arrows, and merged multi-row/multi-column headers.
+Handles real-world smartphone photos & scans of lab datasheets:
+  - Camera perspective / keystone trapezoid distortion (without needing black desk margins)
+  - Slight rotation tilt (-3..+3 deg) and paper curvature
+  - High-resolution (12MP+) and low-resolution photos uniformly via normalized grid analysis
+  - Gray-shaded columns, uneven lighting, hand-drawn vertical arrows, and merged headers
 """
 
 from __future__ import annotations
@@ -45,32 +48,162 @@ def box_mean_1d(arr: np.ndarray, radius: int, axis: int) -> np.ndarray:
     return (cs[2 * r + 1 :, :] - cs[: -2 * r - 1, :]) / float(2 * r + 1)
 
 
+def _solve_perspective_coeffs(
+    dst_pts: list[tuple[float, float]],
+    src_pts: list[tuple[float, float]],
+) -> tuple[float, ...]:
+    """Solve 8-parameter projective homography mapping dst (x', y') -> src (x, y) for PIL PERSPECTIVE."""
+    matrix = []
+    rhs = []
+    for (xd, yd), (xs, ys) in zip(dst_pts, src_pts):
+        matrix.append([xd, yd, 1.0, 0.0, 0.0, 0.0, -xs * xd, -xs * yd])
+        rhs.append(xs)
+        matrix.append([0.0, 0.0, 0.0, xd, yd, 1.0, -ys * xd, -ys * yd])
+        rhs.append(ys)
+    coeffs = np.linalg.solve(np.asarray(matrix, dtype=np.float64), np.asarray(rhs, dtype=np.float64))
+    return tuple(float(c) for c in coeffs)
+
+
 def fine_deskew(image: Image.Image) -> tuple[Image.Image, float]:
     """Correct slight scan/camera tilt (-3.0..+3.0 deg) by maximizing grid-line projection variance."""
-    gray_small = image.convert("L")
-    scale = min(1.0, 640.0 / max(1, max(gray_small.size)))
-    if scale < 1.0:
-        gray_small = gray_small.resize(
-            (max(16, int(gray_small.width * scale)), max(16, int(gray_small.height * scale))),
-            Image.Resampling.BILINEAR,
+    fixed, ang, _ = rectify_keystone_and_deskew(image, enable_keystone=False)
+    return fixed, ang
+
+
+def rectify_keystone_and_deskew(
+    image: Image.Image,
+    enable_keystone: bool = True,
+) -> tuple[Image.Image, float, float]:
+    """Correct both slight rotation (-3..+3 deg) and camera perspective keystone (-0.08..+0.08).
+
+    Maximizes grid-line projection sharpness directly — works whether or not dark desk borders
+    are visible, and never distorts already-flat scans (requires >= +10% sharpness gain).
+
+    Returns:
+        (rectified_image, rotation_degrees, keystone_factor)
+    """
+    orig_w, orig_h = image.size
+    if min(orig_w, orig_h) < 120:
+        return image, 0.0, 0.0
+
+    scale = min(1.0, 440.0 / float(max(orig_w, orig_h)))
+    sw = max(32, int(round(orig_w * scale)))
+    sh = max(32, int(round(orig_h * scale)))
+    gray_small = image.convert("L").resize((sw, sh), Image.Resampling.BILINEAR)
+    my, mx = max(4, sh // 12), max(4, sw // 12)
+
+    # 1. Fine rotation search (coarse 0.5 deg -> fine 0.15 deg)
+    def _rot_score(ang: float) -> float:
+        rot = gray_small.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=245) if ang else gray_small
+        arr = np.asarray(rot, dtype=np.float32)
+        h_resp = np.maximum(0.0, box_mean_1d(arr, max(6, sh // 50), axis=0) - arr)
+        return float(np.var(h_resp[my : sh - my, mx : sw - mx].mean(axis=1)))
+
+    zero_h_var = _rot_score(0.0)
+    coarse_angs = np.linspace(-3.0, 3.0, 13)
+    best_ang = 0.0
+    best_h_var = zero_h_var
+    for a in coarse_angs:
+        sc = _rot_score(float(a))
+        if sc > best_h_var:
+            best_h_var = sc
+            best_ang = float(a)
+
+    for a in np.linspace(best_ang - 0.45, best_ang + 0.45, 7):
+        sc = _rot_score(float(a))
+        if sc > best_h_var:
+            best_h_var = sc
+            best_ang = float(a)
+
+    work_img = image
+    applied_ang = 0.0
+    if abs(best_ang) >= 0.25 and best_h_var > zero_h_var * 1.04:
+        bg = int(np.percentile(np.asarray(gray_small), 85))
+        work_img = image.rotate(best_ang, resample=Image.Resampling.BICUBIC, fillcolor=(bg, bg, bg))
+        applied_ang = round(best_ang, 2)
+        gray_small = work_img.convert("L").resize((sw, sh), Image.Resampling.BILINEAR)
+
+    if not enable_keystone:
+        return work_img, applied_ang, 0.0
+
+    # 2. Perspective keystone search (both X-keystone from pitch tilt and Y-keystone from yaw tilt)
+    arr0 = np.asarray(gray_small, dtype=np.float32)
+    v_resp0 = np.maximum(0.0, box_mean_1d(arr0, max(6, sw // 50), axis=1) - arr0)
+    h_resp0 = np.maximum(0.0, box_mean_1d(arr0, max(6, sh // 50), axis=0) - arr0)
+    v_bin0 = (v_resp0 > 10.5).astype(np.float32)
+    h_bin0 = (h_resp0 > 10.5).astype(np.float32)
+
+    ky_my, ky_mx = max(6, sh // 10), max(6, sw // 20)
+    ys_g, xs_g = np.mgrid[ky_my : sh - ky_my, ky_mx : sw - ky_mx]
+    cx = (sw - 1) * 0.5
+    cy = (sh - 1) * 0.5
+    dx_g = xs_g - cx
+    dy_g = ys_g - cy
+    dx_norm = dx_g / max(1.0, cx)
+    dy_norm = dy_g / max(1.0, cy)
+
+    def _kx_score(k: float) -> float:
+        src_x = np.rint(xs_g + k * dx_g * dy_norm).astype(np.int32)
+        valid = (src_x >= 0) & (src_x < sw)
+        sampled = v_bin0[ys_g, np.clip(src_x, 0, sw - 1)] * valid
+        return float(np.var(sampled.mean(axis=0)))
+
+    def _ky_score(k: float) -> float:
+        src_y = np.rint(ys_g + k * dy_g * dx_norm).astype(np.int32)
+        valid = (src_y >= 0) & (src_y < sh)
+        sampled = h_bin0[np.clip(src_y, 0, sh - 1), xs_g] * valid
+        return float(np.var(sampled.mean(axis=1)))
+
+    # Coarse -> fine search for vertical keystone kx
+    zero_vx = _kx_score(0.0)
+    best_kx, best_vx = 0.0, zero_vx
+    for k in np.linspace(-0.08, 0.08, 17):
+        sc = _kx_score(float(k))
+        if sc > best_vx:
+            best_vx, best_kx = sc, float(k)
+    for k in np.linspace(best_kx - 0.009, best_kx + 0.009, 7):
+        sc = _kx_score(float(k))
+        if sc > best_vx:
+            best_vx, best_kx = sc, float(k)
+
+    # Coarse -> fine search for horizontal keystone ky
+    zero_hy = _ky_score(0.0)
+    best_ky, best_hy = 0.0, zero_hy
+    for k in np.linspace(-0.07, 0.07, 15):
+        sc = _ky_score(float(k))
+        if sc > best_hy:
+            best_hy, best_ky = sc, float(k)
+    for k in np.linspace(best_ky - 0.009, best_ky + 0.009, 7):
+        sc = _ky_score(float(k))
+        if sc > best_hy:
+            best_hy, best_ky = sc, float(k)
+
+    use_kx = best_kx if (abs(best_kx) >= 0.008 and best_vx > zero_vx * 1.10) else 0.0
+    use_ky = best_ky if (abs(best_ky) >= 0.008 and best_hy > zero_hy * 1.10) else 0.0
+
+    if use_kx != 0.0 or use_ky != 0.0:
+        w, h = work_img.size
+        cx_f, cy_f = (w - 1) * 0.5, (h - 1) * 0.5
+
+        def _src_pt(xd: float, yd: float) -> tuple[float, float]:
+            sx = xd + use_kx * (xd - cx_f) * ((yd - cy_f) / max(1.0, cy_f))
+            sy = yd + use_ky * (yd - cy_f) * ((xd - cx_f) / max(1.0, cx_f))
+            return (sx, sy)
+
+        dst_pts = [(0.0, 0.0), (float(w - 1), 0.0), (float(w - 1), float(h - 1)), (0.0, float(h - 1))]
+        src_pts = [_src_pt(xd, yd) for xd, yd in dst_pts]
+        coeffs = _solve_perspective_coeffs(dst_pts, src_pts)
+        bg = int(np.percentile(arr0, 85))
+        work_img = work_img.transform(
+            (w, h),
+            Image.Transform.PERSPECTIVE,
+            coeffs,
+            resample=Image.Resampling.BICUBIC,
+            fillcolor=(bg, bg, bg),
         )
 
-    best_ang = 0.0
-    best_var = -1.0
-    for ang in np.linspace(-3.0, 3.0, 25):
-        rot = gray_small.rotate(float(ang), resample=Image.Resampling.BILINEAR, fillcolor=250)
-        arr = np.asarray(rot, dtype=np.float32)
-        resp = np.maximum(0.0, box_mean_1d(arr, 10, axis=0) - arr)
-        var = float(np.var(resp.mean(axis=1)))
-        if var > best_var:
-            best_var = var
-            best_ang = float(ang)
-
-    if abs(best_ang) >= 0.25:
-        bg = int(np.median(np.asarray(image.convert("L"))))
-        corrected = image.rotate(best_ang, resample=Image.Resampling.BICUBIC, fillcolor=(bg, bg, bg))
-        return corrected, round(best_ang, 2)
-    return image, 0.0
+    applied_k = round(use_kx if abs(use_kx) >= abs(use_ky) else use_ky, 4)
+    return work_img, applied_ang, applied_k
 
 
 def _filter_long_runs(mask: np.ndarray, min_len: int, axis: int) -> np.ndarray:
@@ -124,17 +257,33 @@ def detect_adaptive_table_with_merges(
     image: Image.Image,
     max_cells: int = 800,
 ) -> tuple[list[TableCellRegion], list[int] | None, tuple[int, int]]:
-    """Detect ruled lab tables under uneven lighting & gray cell shading, preserving merged cells.
+    """Detect ruled lab tables under uneven lighting, phone camera tilt & gray shading, preserving merges.
+
+    Operates on a resolution-normalized working canvas (~960px long side) so high-res smartphone photos
+    and smaller scans behave identically, then maps cell bounding boxes cleanly back to full resolution.
 
     Returns:
         (cells, table_bbox_xyxy_or_None, (n_rows, n_cols))
     """
-    gray = np.asarray(image.convert("L"), dtype=np.float32)
-    h, w = gray.shape
-    if h < 40 or w < 40:
+    orig_w, orig_h = image.size
+    if orig_h < 40 or orig_w < 40:
         return [], None, (0, 0)
 
-    # 1. Strip near-black outer scanner borders so they do not pollute grid detection
+    work_scale = min(1.0, 960.0 / float(max(orig_w, orig_h)))
+    if work_scale < 1.0:
+        work = image.convert("L").resize(
+            (max(64, int(round(orig_w * work_scale))), max(64, int(round(orig_h * work_scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    else:
+        work = image.convert("L")
+
+    gray = np.asarray(work, dtype=np.float32)
+    h, w = gray.shape
+    sx_inv = orig_w / float(w)
+    sy_inv = orig_h / float(h)
+
+    # 1. Strip near-black outer desk/scanner borders so they do not pollute grid detection
     col_med = np.median(gray, axis=0)
     row_med = np.median(gray, axis=1)
     vx = np.where(col_med > 55)[0]
@@ -151,23 +300,30 @@ def detect_adaptive_table_with_merges(
     h_resp = box_mean_1d(sub, radius=max(8, sh // 45), axis=0) - sub
     v_resp = box_mean_1d(sub, radius=max(8, sw // 45), axis=1) - sub
 
-    h_raw = h_resp > 13.0
-    v_raw = v_resp > 13.0
+    h_raw = h_resp > 11.5
+    v_raw = v_resp > 11.5
 
-    # Bridge 1px gaps caused by JPEG compression or slight tilt
+    # Bridge 1px breaks AND create a 3px orthogonal corridor to tolerate slight paper bow / residual tilt
     hb = h_raw.copy()
     hb[:, 1:] |= h_raw[:, :-1]
     hb[:, :-1] |= h_raw[:, 1:]
+    hb2 = hb.copy()
+    hb2[1:, :] |= hb[:-1, :]
+    hb2[:-1, :] |= hb[1:, :]
+
     vb = v_raw.copy()
     vb[1:, :] |= v_raw[:-1, :]
     vb[:-1, :] |= v_raw[1:, :]
+    vb2 = vb.copy()
+    vb2[:, 1:] |= vb[:, :-1]
+    vb2[:, :-1] |= vb[:, 1:]
 
-    h_mask = _filter_long_runs(hb, min_len=max(24, sw // 18), axis=1)
-    v_mask = _filter_long_runs(vb, min_len=max(20, sh // 18), axis=0)
+    h_mask = _filter_long_runs(hb2, min_len=max(20, sw // 22), axis=1)
+    v_mask = _filter_long_runs(vb2, min_len=max(18, sh // 22), axis=0)
 
-    # Ignore 4px image-frame artifacts at extreme edges
+    # Ignore extreme 2-4px image-frame artifacts while preserving borders close to page edge
     edge_y = max(3, min(6, sh // 90))
-    edge_x = max(3, min(6, sw // 90))
+    edge_x = max(2, min(4, sw // 150))
 
     h_proj = h_mask.mean(axis=1)
     v_proj = v_mask.mean(axis=0)
@@ -176,8 +332,8 @@ def detect_adaptive_table_with_merges(
     v_proj[:edge_x] = 0.0
     v_proj[sw - edge_x :] = 0.0
 
-    h_lines_rel = _merge_peaks(np.where(h_proj > 0.25)[0], min_gap=max(6, sh // 55))
-    v_lines_rel = _merge_peaks(np.where(v_proj > 0.22)[0], min_gap=max(5, sw // 75))
+    h_lines_rel = _merge_peaks(np.where(h_proj > 0.22)[0], min_gap=max(6, sh // 60))
+    v_lines_rel = _merge_peaks(np.where(v_proj > 0.18)[0], min_gap=max(5, sw // 80))
 
     if len(h_lines_rel) < 2 or len(v_lines_rel) < 2:
         return [], None, (0, 0)
@@ -187,26 +343,104 @@ def detect_adaptive_table_with_merges(
     if (ty2 - ty1) < 30 or (tx2 - tx1) < 30:
         return [], None, (0, 0)
 
-    # 3. Re-project strictly inside the table bounds for sharper sub-column/sub-row discovery
+    # 3. Re-project strictly inside the table bounds with 3px smoothing for bowed lines
     h_in = h_mask[ty1 : ty2 + 1, tx1 : tx2 + 1]
     v_in = v_mask[ty1 : ty2 + 1, tx1 : tx2 + 1]
+    h_in_p = np.convolve(h_in.mean(axis=1), [0.25, 0.5, 0.25], mode="same")
+    v_in_p = np.convolve(v_in.mean(axis=0), [0.25, 0.5, 0.25], mode="same")
+
     h_lines_rel = [
-        ty1 + y for y in _merge_peaks(np.where(h_in.mean(axis=1) > 0.28)[0], min_gap=max(6, (ty2 - ty1) // 55))
+        ty1 + y for y in _merge_peaks(np.where(h_in_p > 0.22)[0], min_gap=max(6, (ty2 - ty1) // 60))
     ]
     v_lines_rel = [
-        tx1 + x for x in _merge_peaks(np.where(v_in.mean(axis=0) > 0.24)[0], min_gap=max(5, (tx2 - tx1) // 75))
+        tx1 + x for x in _merge_peaks(np.where(v_in_p > 0.18)[0], min_gap=max(5, (tx2 - tx1) // 80))
     ]
 
-    # Prune spurious outer margin slivers (e.g. paper edge or clip shadow next to table border)
+    if len(h_lines_rel) < 2 or len(v_lines_rel) < 2:
+        return [], None, (0, 0)
+
+    # 4. Gap recovery: if a large gap (>1.75x median row/col size) exists inside the table body,
+    # re-scan with a relaxed threshold to catch faint or slightly bowed grid lines.
+    if len(h_lines_rel) >= 4:
+        r_gaps = [h_lines_rel[i + 1] - h_lines_rel[i] for i in range(len(h_lines_rel) - 1)]
+        med_rh = float(np.median(r_gaps))
+        extra_h: list[int] = []
+        for i in range(len(h_lines_rel) - 1):
+            y0, y1 = h_lines_rel[i], h_lines_rel[i + 1]
+            # Leave bottom notes/footer gap intact
+            if i < len(h_lines_rel) - 2 and (y1 - y0) > max(16.0, med_rh * 1.75):
+                seg = h_in_p[y0 - ty1 + 4 : max(y0 - ty1 + 5, y1 - ty1 - 3)]
+                for pk in _merge_peaks(np.where(seg > 0.13)[0], min_gap=max(6, int(med_rh * 0.55))):
+                    extra_h.append(y0 + 4 + pk)
+        if extra_h:
+            h_lines_rel = sorted(set(h_lines_rel + extra_h))
+
+    if len(v_lines_rel) >= 4:
+        c_gaps = [v_lines_rel[i + 1] - v_lines_rel[i] for i in range(len(v_lines_rel) - 1)]
+        med_cw = float(np.median(c_gaps))
+        extra_v: list[int] = []
+        for i in range(len(v_lines_rel) - 1):
+            x0, x1 = v_lines_rel[i], v_lines_rel[i + 1]
+            if (x1 - x0) > max(16.0, med_cw * 1.75):
+                seg = v_in_p[x0 - tx1 + 4 : max(x0 - tx1 + 5, x1 - tx1 - 3)]
+                for pk in _merge_peaks(np.where(seg > 0.12)[0], min_gap=max(5, int(med_cw * 0.55))):
+                    extra_v.append(x0 + 4 + pk)
+        if extra_v:
+            v_lines_rel = sorted(set(v_lines_rel + extra_v))
+
+    # Prune spurious outer paper margins (rows above the real ruled table with almost no vertical dividers,
+    # and narrow left/right paper margin strips with almost no horizontal dividers).
+    if len(h_lines_rel) >= 6 and len(v_lines_rel) >= 5:
+        v_band_x1, v_band_x2 = v_lines_rel[0], v_lines_rel[-1]
+        while len(h_lines_rel) >= 6:
+            y0, y1 = h_lines_rel[0], h_lines_rel[1]
+            # Count how many internal vertical lines actually exist inside this top band
+            active_v = 0
+            for xv in v_lines_rel[1:-1]:
+                strip = v_mask[y0 + 1 : max(y0 + 2, y1 - 1), max(0, xv - 3) : min(sw, xv + 4)]
+                if strip.size and float(strip.any(axis=1).mean()) >= 0.40:
+                    active_v += 1
+            ratio_v = active_v / float(max(1, len(v_lines_rel) - 2))
+            if ratio_v < 0.22:
+                h_lines_rel.pop(0)
+            else:
+                break
+
+    if len(v_lines_rel) >= 5 and len(h_lines_rel) >= 5:
+        med_cw_pre = float(np.median([v_lines_rel[i + 1] - v_lines_rel[i] for i in range(len(v_lines_rel) - 1)]))
+        # Check leftmost strip
+        while len(v_lines_rel) >= 5 and (v_lines_rel[1] - v_lines_rel[0]) < max(12.0, med_cw_pre * 0.72):
+            x0, x1 = v_lines_rel[0], v_lines_rel[1]
+            active_h = 0
+            for yh in h_lines_rel[1:-1]:
+                strip = h_mask[max(0, yh - 3) : min(sh, yh + 4), x0 + 1 : max(x0 + 2, x1 - 1)]
+                if strip.size and float(strip.any(axis=0).mean()) >= 0.40:
+                    active_h += 1
+            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.35:
+                v_lines_rel.pop(0)
+            else:
+                break
+        # Check rightmost strip
+        while len(v_lines_rel) >= 5 and (v_lines_rel[-1] - v_lines_rel[-2]) < max(12.0, med_cw_pre * 0.72):
+            x0, x1 = v_lines_rel[-2], v_lines_rel[-1]
+            active_h = 0
+            for yh in h_lines_rel[1:-1]:
+                strip = h_mask[max(0, yh - 3) : min(sh, yh + 4), x0 + 1 : max(x0 + 2, x1 - 1)]
+                if strip.size and float(strip.any(axis=0).mean()) >= 0.40:
+                    active_h += 1
+            if (active_h / float(max(1, len(h_lines_rel) - 2))) < 0.35:
+                v_lines_rel.pop()
+            else:
+                break
+
+    # Prune spurious outer paper slivers (e.g. shadow next to table border)
     table_w = max(1, v_lines_rel[-1] - v_lines_rel[0])
-    while len(v_lines_rel) > 2 and (v_lines_rel[1] - v_lines_rel[0]) < max(8, int(table_w * 0.022)):
+    while len(v_lines_rel) > 2 and (v_lines_rel[1] - v_lines_rel[0]) < max(7, int(table_w * 0.018)):
         v_lines_rel.pop(0)
-    while len(v_lines_rel) > 2 and (v_lines_rel[-1] - v_lines_rel[-2]) < max(8, int(table_w * 0.015)):
+    while len(v_lines_rel) > 2 and (v_lines_rel[-1] - v_lines_rel[-2]) < max(7, int(table_w * 0.015)):
         v_lines_rel.pop()
 
-    # Prune spurious internal vertical lines caused by long hand-drawn arrows inside a single column:
-    # A real table column divider almost always has support in the top 28% (header rows);
-    # a hand-drawn arrow starts partway down a narrow data column and splits it into thin halves.
+    # Prune spurious internal vertical lines caused by long hand-drawn arrows inside a single column
     if len(v_lines_rel) >= 4 and len(h_lines_rel) >= 4:
         col_widths = [v_lines_rel[i + 1] - v_lines_rel[i] for i in range(len(v_lines_rel) - 1)]
         med_cw = float(np.median(col_widths))
@@ -218,7 +452,7 @@ def detect_adaptive_table_with_merges(
             right_gap = v_lines_rel[idx + 1] - xv
             top_strip = v_mask[h_lines_rel[0] : top_zone_end, max(0, xv - 2) : min(sw, xv + 3)]
             top_cov = float(top_strip.any(axis=1).mean()) if top_strip.size else 0.0
-            if top_cov < 0.12 and min(left_gap, right_gap) < max(16.0, med_cw * 0.78):
+            if top_cov < 0.12 and min(left_gap, right_gap) < max(14.0, med_cw * 0.78):
                 continue
             filtered_v.append(xv)
         filtered_v.append(v_lines_rel[-1])
@@ -229,15 +463,11 @@ def detect_adaptive_table_with_merges(
     if n_rows < 1 or n_cols < 1:
         return [], None, (0, 0)
 
-    # 4. Internal edge verification for TRUE merged-cell reconstruction
-    # CRITICAL: Never OR with pixel-level `v_resp > 9` across a wide band, because dark text strokes
-    # inside borderless merged headers (`실험일자: 2026. 12. 10.`) would falsely split merged cells!
-    # Instead, require EITHER a verified long run in `v_mask`/`h_mask`, OR a single-pixel-column
-    # continuous dark stroke spanning >= 72% of the cell's full edge height/width.
+    # 5. Internal edge verification for TRUE merged-cell reconstruction
     has_right = np.ones((n_rows, n_cols), dtype=bool)
     has_bottom = np.ones((n_rows, n_cols), dtype=bool)
-    v_fine = v_resp > 10.5
-    h_fine = h_resp > 10.5
+    v_fine = v_resp > 9.5
+    h_fine = h_resp > 9.5
 
     for r in range(n_rows):
         y0, y1 = h_lines_rel[r], h_lines_rel[r + 1]
@@ -245,33 +475,30 @@ def detect_adaptive_table_with_merges(
         sy1 = max(sy0 + 1, min(sh, y1 - 1))
         for c in range(n_cols - 1):
             xv = v_lines_rel[c + 1]
-            x_lo = max(0, xv - 2)
-            x_hi = min(sw, xv + 3)
-            # Check long-line mask first
+            x_lo = max(0, xv - 3)
+            x_hi = min(sw, xv + 4)
             mask_cov = float(v_mask[sy0:sy1, x_lo:x_hi].any(axis=1).mean())
-            if mask_cov >= 0.48:
+            if mask_cov >= 0.45:
                 has_right[r, c] = True
                 continue
-            # Otherwise check if a crisp single-column vertical divider spans >= 72% continuously
             best_run = 0.0
             for xx in range(x_lo, x_hi):
-                # Allow +-1px micro-slant along exact column xx
                 col_vec = v_fine[sy0:sy1, max(0, xx - 1) : min(sw, xx + 2)].any(axis=1)
                 ratio = _max_contiguous_true_ratio(col_vec)
                 if ratio > best_run:
                     best_run = ratio
-            has_right[r, c] = best_run >= 0.72
+            has_right[r, c] = best_run >= 0.65
 
     for r in range(n_rows - 1):
         yh = h_lines_rel[r + 1]
-        y_lo = max(0, yh - 2)
-        y_hi = min(sh, yh + 3)
+        y_lo = max(0, yh - 3)
+        y_hi = min(sh, yh + 4)
         for c in range(n_cols):
             x0, x1 = v_lines_rel[c], v_lines_rel[c + 1]
             sx0 = min(sw - 1, x0 + 2)
             sx1 = max(sx0 + 1, min(sw, x1 - 1))
             mask_cov = float(h_mask[y_lo:y_hi, sx0:sx1].any(axis=0).mean())
-            if mask_cov >= 0.38:
+            if mask_cov >= 0.36:
                 has_bottom[r, c] = True
                 continue
             best_run = 0.0
@@ -280,7 +507,38 @@ def detect_adaptive_table_with_merges(
                 ratio = _max_contiguous_true_ratio(row_vec)
                 if ratio > best_run:
                     best_run = ratio
-            has_bottom[r, c] = best_run >= 0.56
+            has_bottom[r, c] = best_run >= 0.52
+
+    # 6. Context-aware data-row/col merge guard:
+    # In regular data rows (where >=55% of columns have a bottom border), protect faint/shadowed
+    # dividers from accidentally merging adjacent filled data cells while leaving header/footer merges intact.
+    data_start = 2 if n_rows >= 6 else 0
+    for r in range(data_start, n_rows - 1):
+        if float(has_bottom[r, :].mean()) >= 0.55:
+            yh = h_lines_rel[r + 1]
+            y_lo = max(0, yh - 3)
+            y_hi = min(sh, yh + 4)
+            for c in range(n_cols):
+                if not has_bottom[r, c]:
+                    x0, x1 = v_lines_rel[c], v_lines_rel[c + 1]
+                    sx0 = min(sw - 1, x0 + 2)
+                    sx1 = max(sx0 + 1, min(sw, x1 - 1))
+                    if float(h_fine[y_lo:y_hi, sx0:sx1].any(axis=0).mean()) >= 0.25:
+                        has_bottom[r, c] = True
+
+    if n_rows >= 6:
+        for c in range(n_cols - 1):
+            if float(has_right[data_start : n_rows - 1, c].mean()) >= 0.55:
+                xv = v_lines_rel[c + 1]
+                x_lo = max(0, xv - 3)
+                x_hi = min(sw, xv + 4)
+                for r in range(data_start, n_rows - 1):
+                    if not has_right[r, c] and float(has_bottom[r, :].mean()) >= 0.50:
+                        y0, y1 = h_lines_rel[r], h_lines_rel[r + 1]
+                        sy0 = min(sh - 1, y0 + 2)
+                        sy1 = max(sy0 + 1, min(sh, y1 - 1))
+                        if float(v_fine[sy0:sy1, x_lo:x_hi].any(axis=1).mean()) >= 0.25:
+                            has_right[r, c] = True
 
     visited = np.zeros((n_rows, n_cols), dtype=bool)
     regions: list[TableCellRegion] = []
@@ -308,20 +566,20 @@ def detect_adaptive_table_with_merges(
                     col=c,
                     row_span=r_end - r + 1,
                     col_span=c_end - c + 1,
-                    x1=ox1 + v_lines_rel[c],
-                    y1=oy1 + h_lines_rel[r],
-                    x2=ox1 + v_lines_rel[c_end + 1],
-                    y2=oy1 + h_lines_rel[r_end + 1],
+                    x1=max(0, min(orig_w - 1, int(round((ox1 + v_lines_rel[c]) * sx_inv)))),
+                    y1=max(0, min(orig_h - 1, int(round((oy1 + h_lines_rel[r]) * sy_inv)))),
+                    x2=max(1, min(orig_w, int(round((ox1 + v_lines_rel[c_end + 1]) * sx_inv)))),
+                    y2=max(1, min(orig_h, int(round((oy1 + h_lines_rel[r_end + 1]) * sy_inv)))),
                 )
             )
             if len(regions) >= max_cells:
                 break
 
     table_bbox = [
-        ox1 + v_lines_rel[0],
-        oy1 + h_lines_rel[0],
-        ox1 + v_lines_rel[-1],
-        oy1 + h_lines_rel[-1],
+        max(0, int(round((ox1 + v_lines_rel[0]) * sx_inv))),
+        max(0, int(round((oy1 + h_lines_rel[0]) * sy_inv))),
+        min(orig_w, int(round((ox1 + v_lines_rel[-1]) * sx_inv))),
+        min(orig_h, int(round((oy1 + h_lines_rel[-1]) * sy_inv))),
     ]
     return regions, table_bbox, (n_rows, n_cols)
 
@@ -340,12 +598,13 @@ def cell_has_ink(crop: Image.Image) -> bool:
         return False
 
     bg = float(np.percentile(inner, 85))
-    dark = (bg - inner) > 25.0
+    delta_thresh = 18.0 if min(h, w) < 22 else 23.0
+    dark = (bg - inner) > delta_thresh
     ink_ratio = float(dark.mean())
-    if ink_ratio < 0.008 or ink_ratio > 0.88:
+    if ink_ratio < 0.006 or ink_ratio > 0.88:
         return False
 
-    if int(dark.sum()) < 6:
+    if int(dark.sum()) < (4 if min(h, w) < 20 else 6):
         return False
     return True
 
