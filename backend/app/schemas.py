@@ -68,6 +68,20 @@ class ExcelExportRequest(BaseModel):
     cells: list[ExcelCellInput]
 
 
+class ExcelSheetInput(BaseModel):
+    sheet_title: str = Field(default="Sheet", max_length=60)
+    source_filename: str = Field(default="", max_length=120)
+    confidence_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    rows: int = Field(ge=0, le=500)
+    cols: int = Field(ge=0, le=100)
+    cells: list[ExcelCellInput]
+
+
+class ExcelBatchExportRequest(BaseModel):
+    filename: str = Field(default="lab_digits_batch.xlsx", max_length=120)
+    sheets: list[ExcelSheetInput] = Field(min_length=1, max_length=50)
+
+
 class FeedbackSampleInput(BaseModel):
     cell_id: str | None = None
     original_text: str = ""

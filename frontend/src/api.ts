@@ -29,12 +29,8 @@ async function parseErrorMessage(res: Response): Promise<string> {
 }
 
 export async function fetchHealth(apiBaseUrl: string): Promise<HealthResponse> {
-  const res = await fetch(`${normalizeBase(apiBaseUrl)}/health`, {
-    method: "GET",
-  });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
+  const res = await fetch(`${normalizeBase(apiBaseUrl)}/health`, { method: "GET" });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as HealthResponse;
 }
 
@@ -53,10 +49,19 @@ export async function recognizeImage(
     method: "POST",
     body: form,
   });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as RecognitionResponse;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename.endsWith(".xlsx") ? filename : `${filename}.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 export async function downloadExcel(
@@ -88,19 +93,49 @@ export async function downloadExcel(
       })),
     }),
   });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  triggerBlobDownload(await res.blob(), params.filename);
+}
 
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = params.filename.endsWith(".xlsx") ? params.filename : `${params.filename}.xlsx`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+export async function downloadBatchExcel(
+  apiBaseUrl: string,
+  params: {
+    filename: string;
+    sheets: Array<{
+      sheetTitle: string;
+      sourceFilename: string;
+      rows: number;
+      cols: number;
+      confidenceThreshold: number;
+      cells: CellResult[];
+    }>;
+  }
+): Promise<void> {
+  const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/export-xlsx-batch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: params.filename,
+      sheets: params.sheets.map((s) => ({
+        sheet_title: s.sheetTitle,
+        source_filename: s.sourceFilename,
+        rows: s.rows,
+        cols: s.cols,
+        confidence_threshold: s.confidenceThreshold,
+        cells: s.cells.map((c) => ({
+          row: c.row,
+          col: c.col,
+          text: c.text,
+          confidence: c.confidence,
+          needs_review: c.needs_review,
+          edited: c.edited,
+          original_text: c.original_text,
+        })),
+      })),
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  triggerBlobDownload(await res.blob(), params.filename);
 }
 
 export async function submitActiveLearningFeedback(
@@ -126,8 +161,6 @@ export async function submitActiveLearningFeedback(
       samples,
     }),
   });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as FeedbackBatchResponse;
 }

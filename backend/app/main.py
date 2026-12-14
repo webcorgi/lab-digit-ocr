@@ -14,10 +14,11 @@ from PIL import UnidentifiedImageError
 from app.active_learning import ActiveLearningStore
 from app.charset import ALLOWED_CHARS
 from app.config import Settings, get_settings
-from app.excel_exporter import build_excel_bytes
+from app.excel_exporter import build_batch_excel_bytes, build_excel_bytes
 from app.inference import LabDigitOCREngine, ModelNotReadyError
 from app.preprocessing import load_image_from_bytes
 from app.schemas import (
+    ExcelBatchExportRequest,
     ExcelCellInput,
     ExcelExportRequest,
     FeedbackBatchRequest,
@@ -135,6 +136,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={
                 "Content-Disposition": f"attachment; filename=\"lab_digits.xlsx\"; filename*=UTF-8''{encoded_name}"
+            },
+        )
+
+    @app.post("/api/v1/export-xlsx-batch")
+    def export_xlsx_batch(payload: ExcelBatchExportRequest) -> Response:
+        xlsx_bytes = build_batch_excel_bytes(payload)
+        safe_name = re.sub(r"[^a-zA-Z0-9가-힣._-]", "_", payload.filename.strip()) or "lab_digits_batch.xlsx"
+        if not safe_name.lower().endswith(".xlsx"):
+            safe_name += ".xlsx"
+        encoded_name = quote(safe_name)
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"lab_digits_batch.xlsx\"; filename*=UTF-8''{encoded_name}"
             },
         )
 

@@ -152,3 +152,53 @@ def test_cors_wildcard_supports_cloudflare_pages(temp_onnx_models_dir: Path, tmp
     )
     assert res.status_code == 200
     assert res.headers.get("access-control-allow-origin") == "https://lab-digit-ocr.pages.dev"
+
+
+def test_batch_excel_export_creates_unique_sheets_and_consolidated_review(temp_onnx_models_dir: Path, tmp_path: Path):
+    client = _make_test_client(temp_onnx_models_dir, tmp_path / "al")
+    res = client.post(
+        "/api/v1/export-xlsx-batch",
+        json={
+            "filename": "lab_batch.xlsx",
+            "sheets": [
+                {
+                    "sheet_title": "exp_sheet.png",
+                    "source_filename": "exp_sheet.png",
+                    "confidence_threshold": 0.95,
+                    "rows": 1,
+                    "cols": 2,
+                    "cells": [
+                        {"row": 0, "col": 0, "text": "12.5", "confidence": 0.99, "needs_review": False},
+                        {"row": 0, "col": 1, "text": "-0.4", "confidence": 0.88, "needs_review": True},
+                    ],
+                },
+                {
+                    "sheet_title": "exp_sheet.png",  # duplicate name must auto-deduplicate
+                    "source_filename": "exp_sheet.png",
+                    "confidence_threshold": 0.95,
+                    "rows": 1,
+                    "cols": 1,
+                    "cells": [
+                        {
+                            "row": 0,
+                            "col": 0,
+                            "text": "99.1",
+                            "confidence": 0.80,
+                            "needs_review": False,
+                            "edited": True,
+                            "original_text": "99.7",
+                        }
+                    ],
+                },
+            ],
+        },
+    )
+    assert res.status_code == 200
+    assert "spreadsheetml" in res.headers["content-type"]
+    wb = load_workbook(io.BytesIO(res.content))
+    assert wb.sheetnames == ["exp_sheet", "exp_sheet_2", "검수필요목록"]
+    assert wb["exp_sheet"]["B2"].value == 12.5
+    assert wb["exp_sheet"]["C2"].value == -0.4
+    assert wb["exp_sheet_2"]["B2"].value == 99.1
+    assert wb["검수필요목록"].max_row == 3  # Header + 2 review/edited rows across both sheets
+

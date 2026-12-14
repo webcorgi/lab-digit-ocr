@@ -1,4 +1,5 @@
 import {
+  downloadBatchExcel,
   downloadExcel,
   fetchHealth,
   getDefaultApiBaseUrl,
@@ -15,11 +16,25 @@ import "./styles.css";
 
 const ALLOWED_REGEX = /^[0-9.,-]*$/;
 const LOCAL_BANK_KEY = "lab_ocr_learning_bank_v1";
-const SAMPLE_MATRIX = [
-  ["12.45", "-0.38", "1,024.5", "0.0042"],
-  ["15.80", "-1.12", "980.0", "0.0051"],
-  ["18.22", "-2.05", "1,150.25", "0.0039"],
-  ["21.90", "0.00", "1,290.8", "0.0047"],
+const SAMPLE_MATRICES: Array<{ name: string; rows: string[][] }> = [
+  {
+    name: "sample_exp_01.png",
+    rows: [
+      ["12.45", "-0.38", "1,024.5", "0.0042"],
+      ["15.80", "-1.12", "980.0", "0.0051"],
+      ["18.22", "-2.05", "1,150.25", "0.0039"],
+      ["21.90", "0.00", "1,290.8", "0.0047"],
+    ],
+  },
+  {
+    name: "sample_exp_02.png",
+    rows: [
+      ["34.10", "-4.55", "2,400.0", "0.0125"],
+      ["38.75", "-3.20", "2,510.5", "0.0138"],
+      ["41.05", "-1.95", "2,625.25", "0.0144"],
+      ["45.60", "0.25", "2,780.0", "0.0159"],
+    ],
+  },
 ];
 
 interface SavedCorrection {
@@ -32,25 +47,35 @@ interface SavedCorrection {
   crop_base64: string;
 }
 
+interface BatchItem {
+  id: string;
+  file: File;
+  previewUrl: string;
+  status: "queued" | "processing" | "done" | "error";
+  error: string | null;
+  result: RecognitionResponse | null;
+  cells: CellResult[];
+  selectedCellId: string | null;
+}
+
 interface AppState {
   apiBaseUrl: string;
   health: HealthResponse | null;
   healthLoading: boolean;
   showSettings: boolean;
-  selectedFile: File | null;
-  previewUrl: string | null;
   mode: RecognitionMode;
   confidenceThreshold: number;
-  loading: boolean;
+  items: BatchItem[];
+  activeItemId: string | null;
+  queueRunning: boolean;
   exporting: boolean;
   savingAl: boolean;
   onlyReviewFocus: boolean;
   toast: { type: "ok" | "err"; text: string } | null;
-  result: RecognitionResponse | null;
-  cells: CellResult[];
-  selectedCellId: string | null;
   learningBank: SavedCorrection[];
 }
+
+let itemSeq = 1;
 
 function resolveInitialApiUrl(): string {
   const saved = localStorage.getItem("lab_ocr_api_url");
@@ -85,20 +110,22 @@ const state: AppState = {
   health: null,
   healthLoading: true,
   showSettings: false,
-  selectedFile: null,
-  previewUrl: null,
   mode: "table",
   confidenceThreshold: 0.95,
-  loading: false,
+  items: [],
+  activeItemId: null,
+  queueRunning: false,
   exporting: false,
   savingAl: false,
   onlyReviewFocus: false,
   toast: null,
-  result: null,
-  cells: [],
-  selectedCellId: null,
   learningBank: loadLearningBank(),
 };
+
+function getActiveItem(): BatchItem | null {
+  if (!state.items.length) return null;
+  return state.items.find((x) => x.id === state.activeItemId) ?? state.items[0];
+}
 
 function esc(str: string): string {
   return str
@@ -114,7 +141,7 @@ function setToast(type: "ok" | "err", text: string): void {
   render();
 }
 
-function buildSampleLabSheetFile(): Promise<File> {
+function buildSampleFile(name: string, matrix: string[][]): Promise<File> {
   return new Promise((resolve, reject) => {
     const canvas = document.createElement("canvas");
     canvas.width = 880;
@@ -129,8 +156,8 @@ function buildSampleLabSheetFile(): Promise<File> {
 
     const mx = 48;
     const my = 44;
-    const rows = SAMPLE_MATRIX.length;
-    const cols = SAMPLE_MATRIX[0].length;
+    const rows = matrix.length;
+    const cols = matrix[0].length;
     const cw = (canvas.width - mx * 2) / cols;
     const ch = (canvas.height - my * 2) / rows;
 
@@ -154,7 +181,7 @@ function buildSampleLabSheetFile(): Promise<File> {
     ctx.fillStyle = "#0f172a";
     ctx.font = "600 28px 'Segoe Print', 'Comic Sans MS', sans-serif";
     ctx.textBaseline = "middle";
-    SAMPLE_MATRIX.forEach((rowVals, r) => {
+    matrix.forEach((rowVals, r) => {
       rowVals.forEach((val, c) => {
         ctx.fillText(val, mx + c * cw + 24, my + r * ch + ch / 2);
       });
@@ -165,7 +192,7 @@ function buildSampleLabSheetFile(): Promise<File> {
         reject(new Error("샘플 생성 실패"));
         return;
       }
-      resolve(new File([blob], "sample_lab_sheet.png", { type: "image/png" }));
+      resolve(new File([blob], name, { type: "image/png" }));
     }, "image/png");
   });
 }
@@ -183,74 +210,128 @@ async function refreshHealth(): Promise<void> {
   }
 }
 
-async function acceptFileAndRecognize(file: File): Promise<void> {
-  if (!file.type.startsWith("image/")) {
-    setToast("err", "PNG, JPG, WebP 이미지 파일만 올릴 수 있습니다.");
+async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
+  const incoming = Array.from(fileList);
+  if (!incoming.length) return;
+
+  const valid: File[] = [];
+  let rejected = 0;
+  for (const f of incoming) {
+    if (!f.type.startsWith("image/") || f.size > 10 * 1024 * 1024) {
+      rejected++;
+      continue;
+    }
+    valid.push(f);
+  }
+
+  if (rejected > 0 && valid.length === 0) {
+    setToast("err", "PNG, JPG, WebP 형식(각 10MB 이하)의 이미지만 올릴 수 있습니다.");
     return;
   }
-  if (file.size > 10 * 1024 * 1024) {
-    setToast("err", "이미지 크기는 10MB 이하만 지원합니다.");
+
+  const maxTotal = 50;
+  const available = Math.max(0, maxTotal - state.items.length);
+  const toAdd = valid.slice(0, available);
+  if (toAdd.length === 0) {
+    setToast("err", `한 번에 최대 ${maxTotal}장까지 올릴 수 있습니다.`);
     return;
   }
-  if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
-  state.selectedFile = file;
-  state.previewUrl = URL.createObjectURL(file);
-  state.toast = null;
-  await runRecognition();
+
+  const newItems: BatchItem[] = toAdd.map((file) => ({
+    id: `img_${itemSeq++}`,
+    file,
+    previewUrl: URL.createObjectURL(file),
+    status: "queued",
+    error: null,
+    result: null,
+    cells: [],
+    selectedCellId: null,
+  }));
+
+  const wasEmpty = state.items.length === 0;
+  state.items = [...state.items, ...newItems];
+  if (wasEmpty || !state.activeItemId) {
+    state.activeItemId = newItems[0].id;
+  }
+  state.toast = rejected > 0 ? { type: "err", text: `지원 형식/용량 초과 파일 ${rejected}장은 제외되었습니다.` } : null;
+  render();
+  await processQueue();
 }
 
-async function runRecognition(): Promise<void> {
-  if (!state.selectedFile || state.loading) return;
-  state.loading = true;
-  state.toast = null;
-  render();
+async function processQueue(): Promise<void> {
+  if (state.queueRunning) return;
+  state.queueRunning = true;
   try {
-    const res = await recognizeImage(
-      state.apiBaseUrl,
-      state.selectedFile,
-      state.mode,
-      state.confidenceThreshold
-    );
-    state.result = res;
-    state.cells = res.cells;
-    const firstWarn = res.cells.find((c) => c.needs_review);
-    state.selectedCellId = firstWarn?.cell_id ?? res.cells[0]?.cell_id ?? null;
-  } catch (err) {
-    state.result = null;
-    state.cells = [];
-    state.toast = {
-      type: "err",
-      text: err instanceof Error ? err.message : "인식에 실패했습니다. 잠시 후 다시 시도해 주세요.",
-    };
+    while (true) {
+      const next = state.items.find((x) => x.status === "queued");
+      if (!next) break;
+      next.status = "processing";
+      next.error = null;
+      render();
+
+      try {
+        const res = await recognizeImage(
+          state.apiBaseUrl,
+          next.file,
+          state.mode,
+          state.confidenceThreshold
+        );
+        // Guard in case user deleted item mid-flight
+        if (!state.items.some((x) => x.id === next.id)) continue;
+        next.result = res;
+        next.cells = res.cells;
+        const firstWarn = res.cells.find((c) => c.needs_review);
+        next.selectedCellId = firstWarn?.cell_id ?? res.cells[0]?.cell_id ?? null;
+        next.status = "done";
+      } catch (err) {
+        if (!state.items.some((x) => x.id === next.id)) continue;
+        next.status = "error";
+        next.error = err instanceof Error ? err.message : "인식 실패";
+      }
+      render();
+    }
   } finally {
-    state.loading = false;
+    state.queueRunning = false;
     render();
   }
 }
 
-function resetToUpload(): void {
-  if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
-  state.selectedFile = null;
-  state.previewUrl = null;
-  state.result = null;
-  state.cells = [];
-  state.selectedCellId = null;
+async function rerunAllItems(): Promise<void> {
+  for (const item of state.items) {
+    item.status = "queued";
+    item.error = null;
+    item.result = null;
+    item.cells = [];
+    item.selectedCellId = null;
+  }
+  render();
+  await processQueue();
+}
+
+function removeItem(itemId: string): void {
+  const idx = state.items.findIndex((x) => x.id === itemId);
+  if (idx < 0) return;
+  const [removed] = state.items.splice(idx, 1);
+  URL.revokeObjectURL(removed.previewUrl);
+  if (state.activeItemId === itemId) {
+    state.activeItemId = state.items[Math.max(0, idx - 1)]?.id ?? state.items[0]?.id ?? null;
+  }
+  render();
+}
+
+function resetAll(): void {
+  for (const item of state.items) URL.revokeObjectURL(item.previewUrl);
+  state.items = [];
+  state.activeItemId = null;
   state.onlyReviewFocus = false;
   state.toast = null;
   render();
 }
 
-function jumpToNextReviewCell(): void {
-  const reviewCells = state.cells.filter((c) => c.needs_review && !c.edited);
-  if (reviewCells.length === 0) return;
-  const curIdx = reviewCells.findIndex((c) => c.cell_id === state.selectedCellId);
-  const next = reviewCells[(curIdx + 1) % reviewCells.length];
-  selectCell(next.cell_id, true);
-}
-
 function selectCell(cellId: string, focusInput = false): void {
-  state.selectedCellId = cellId;
-  // Lightweight DOM sync without wiping table inputs
+  const active = getActiveItem();
+  if (!active) return;
+  active.selectedCellId = cellId;
   document.querySelectorAll<HTMLElement>("[data-bbox-id]").forEach((el) => {
     el.classList.toggle("box-selected", el.dataset.bboxId === cellId);
   });
@@ -267,10 +348,21 @@ function selectCell(cellId: string, focusInput = false): void {
   }
 }
 
+function jumpToNextReviewCell(): void {
+  const active = getActiveItem();
+  if (!active) return;
+  const reviewCells = active.cells.filter((c) => c.needs_review && !c.edited);
+  if (reviewCells.length === 0) return;
+  const curIdx = reviewCells.findIndex((c) => c.cell_id === active.selectedCellId);
+  const next = reviewCells[(curIdx + 1) % reviewCells.length];
+  selectCell(next.cell_id, true);
+}
+
 function updateFocusStrip(): void {
   const strip = document.getElementById("focus-strip");
-  if (!strip) return;
-  const sel = state.cells.find((c) => c.cell_id === state.selectedCellId);
+  const active = getActiveItem();
+  if (!strip || !active) return;
+  const sel = active.cells.find((c) => c.cell_id === active.selectedCellId);
   if (!sel) {
     strip.innerHTML = "";
     return;
@@ -287,6 +379,45 @@ function updateFocusStrip(): void {
     </div>
     ${sel.crop_base64 ? `<img src="${sel.crop_base64}" alt="선택 셀 원본" class="crop-thumb" />` : ""}
   `;
+}
+
+function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
+  const out: Array<{ item: BatchItem; cell: CellResult }> = [];
+  for (const item of state.items) {
+    for (const cell of item.cells) {
+      if (cell.edited) out.push({ item, cell });
+    }
+  }
+  return out;
+}
+
+function updateSummaryChips(): void {
+  const active = getActiveItem();
+  const lowN = active ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const edN = active ? active.cells.filter((c) => c.edited).length : 0;
+  const totalEdN = getAllEditedEntries().length;
+
+  const lowEl = document.getElementById("stat-low");
+  const edEl = document.getElementById("stat-edited");
+  const jumpBtn = document.getElementById("btn-jump-review") as HTMLButtonElement | null;
+  const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
+  if (lowEl) lowEl.textContent = String(lowN);
+  if (edEl) edEl.textContent = String(edN);
+  if (jumpBtn) {
+    jumpBtn.disabled = lowN === 0;
+    jumpBtn.textContent = lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨";
+  }
+  if (saveBtn) {
+    saveBtn.disabled = totalEdN === 0 || state.savingAl;
+    saveBtn.textContent = state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`;
+  }
+  if (active) {
+    const qBadge = document.querySelector<HTMLElement>(`[data-qbadge="${CSS.escape(active.id)}"]`);
+    if (qBadge) {
+      qBadge.className = `queue-badge ${lowN > 0 ? "qb-warn" : "qb-ok"}`;
+      qBadge.textContent = lowN > 0 ? `확인 ${lowN}` : "완료";
+    }
+  }
 }
 
 function syncCellVisual(cell: CellResult): void {
@@ -319,64 +450,77 @@ function syncCellVisual(cell: CellResult): void {
   updateFocusStrip();
 }
 
-function updateSummaryChips(): void {
-  const lowN = state.cells.filter((c) => c.needs_review && !c.edited).length;
-  const edN = state.cells.filter((c) => c.edited).length;
-  const lowEl = document.getElementById("stat-low");
-  const edEl = document.getElementById("stat-edited");
-  const jumpBtn = document.getElementById("btn-jump-review") as HTMLButtonElement | null;
-  const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
-  if (lowEl) lowEl.textContent = String(lowN);
-  if (edEl) edEl.textContent = String(edN);
-  if (jumpBtn) {
-    jumpBtn.disabled = lowN === 0;
-    jumpBtn.textContent = lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨";
-  }
-  if (saveBtn) {
-    saveBtn.disabled = edN === 0 || state.savingAl;
-    saveBtn.textContent = state.savingAl ? "저장 중..." : `수정 ${edN}건 오답 저장`;
-  }
-}
-
-async function copyTableToClipboard(): Promise<void> {
-  if (!state.result) return;
+async function copyCurrentTable(): Promise<void> {
+  const active = getActiveItem();
+  if (!active?.result) return;
   const map = new Map<string, string>();
-  for (const c of state.cells) map.set(`${c.row}:${c.col}`, c.text);
+  for (const c of active.cells) map.set(`${c.row}:${c.col}`, c.text);
   const lines: string[] = [];
-  for (let r = 0; r < state.result.rows; r++) {
-    const rowVals: string[] = [];
-    for (let c = 0; c < state.result.cols; c++) {
-      rowVals.push(map.get(`${r}:${c}`) ?? "");
-    }
-    lines.push(rowVals.join("\t"));
+  for (let r = 0; r < active.result.rows; r++) {
+    const rv: string[] = [];
+    for (let c = 0; c < active.result.cols; c++) rv.push(map.get(`${r}:${c}`) ?? "");
+    lines.push(rv.join("\t"));
   }
   try {
     await navigator.clipboard.writeText(lines.join("\n"));
-    setToast("ok", "표가 복사되었습니다. 엑셀이나 스프레드시트에 바로 붙여넣기(Ctrl+V)하세요.");
+    setToast("ok", "현재 표를 복사했습니다. 엑셀에서 Ctrl+V로 붙여넣으세요.");
   } catch {
     setToast("err", "클립보드 복사에 실패했습니다.");
   }
 }
 
-async function handleDownloadExcel(): Promise<void> {
-  if (!state.result || state.exporting) return;
+async function handleDownloadSingleExcel(): Promise<void> {
+  const active = getActiveItem();
+  if (!active?.result || state.exporting) return;
   state.exporting = true;
   render();
   try {
-    const stem = (state.selectedFile?.name || "lab_digits").replace(/\.[^.]+$/, "");
+    const stem = active.file.name.replace(/\.[^.]+$/, "") || "lab_digits";
     await downloadExcel(state.apiBaseUrl, {
       filename: `${stem}_result.xlsx`,
-      rows: state.result.rows,
-      cols: state.result.cols,
-      confidenceThreshold: state.result.confidence_threshold,
-      cells: state.cells,
+      rows: active.result.rows,
+      cols: active.result.cols,
+      confidenceThreshold: active.result.confidence_threshold,
+      cells: active.cells,
     });
-    state.toast = { type: "ok", text: "엑셀(.xlsx) 파일을 다운로드했습니다." };
+    state.toast = { type: "ok", text: `${stem}_result.xlsx 파일을 다운로드했습니다.` };
   } catch (err) {
+    state.toast = { type: "err", text: err instanceof Error ? err.message : "엑셀 생성에 실패했습니다." };
+  } finally {
+    state.exporting = false;
+    render();
+  }
+}
+
+async function handleDownloadBatchExcel(): Promise<void> {
+  const doneItems = state.items.filter((x) => x.status === "done" && x.result);
+  if (!doneItems.length || state.exporting) return;
+  if (doneItems.length === 1) {
+    await handleDownloadSingleExcel();
+    return;
+  }
+
+  state.exporting = true;
+  render();
+  try {
+    const fname = `lab_digits_batch_${doneItems.length}sheets.xlsx`;
+    await downloadBatchExcel(state.apiBaseUrl, {
+      filename: fname,
+      sheets: doneItems.map((item) => ({
+        sheetTitle: item.file.name,
+        sourceFilename: item.file.name,
+        rows: item.result!.rows,
+        cols: item.result!.cols,
+        confidenceThreshold: item.result!.confidence_threshold,
+        cells: item.cells,
+      })),
+    });
     state.toast = {
-      type: "err",
-      text: err instanceof Error ? err.message : "엑셀 생성에 실패했습니다.",
+      type: "ok",
+      text: `${doneItems.length}장 통합 엑셀(${fname})을 다운로드했습니다.`,
     };
+  } catch (err) {
+    state.toast = { type: "err", text: err instanceof Error ? err.message : "통합 엑셀 생성에 실패했습니다." };
   } finally {
     state.exporting = false;
     render();
@@ -384,62 +528,68 @@ async function handleDownloadExcel(): Promise<void> {
 }
 
 async function handleSaveCorrections(): Promise<void> {
-  const edited = state.cells.filter((c) => c.edited && Boolean(c.crop_base64) && ALLOWED_REGEX.test(c.text) && c.text.trim().length > 0);
-  if (edited.length === 0 || state.savingAl) return;
+  const allEdits = getAllEditedEntries().filter(
+    ({ cell }) => Boolean(cell.crop_base64) && ALLOWED_REGEX.test(cell.text) && cell.text.trim().length > 0
+  );
+  if (!allEdits.length || state.savingAl) return;
 
   state.savingAl = true;
   render();
 
-  const srcName = state.selectedFile?.name || "lab_sheet.png";
   const now = new Date().toISOString();
-  const existingIds = new Set(state.learningBank.map((x) => `${x.source_filename}:${x.id}`));
+  const existingKeys = new Set(state.learningBank.map((x) => `${x.source_filename}:${x.id}`));
   const nextBank = [...state.learningBank];
+  const byFile = new Map<string, CellResult[]>();
 
-  for (const c of edited) {
-    const key = `${srcName}:${c.cell_id}`;
+  for (const { item, cell } of allEdits) {
+    const srcName = item.file.name;
+    const key = `${srcName}:${cell.cell_id}`;
     const entry: SavedCorrection = {
-      id: c.cell_id,
+      id: cell.cell_id,
       saved_at: now,
       source_filename: srcName,
-      original_text: c.original_text ?? "",
-      corrected_text: c.text.trim(),
-      confidence: c.confidence,
-      crop_base64: c.crop_base64 as string,
+      original_text: cell.original_text ?? "",
+      corrected_text: cell.text.trim(),
+      confidence: cell.confidence,
+      crop_base64: cell.crop_base64 as string,
     };
-    if (existingIds.has(key)) {
+    if (existingKeys.has(key)) {
       const idx = nextBank.findIndex((x) => `${x.source_filename}:${x.id}` === key);
       if (idx >= 0) nextBank[idx] = entry;
     } else {
       nextBank.push(entry);
-      existingIds.add(key);
+      existingKeys.add(key);
     }
+    const bucket = byFile.get(srcName) ?? [];
+    bucket.push(cell);
+    byFile.set(srcName, bucket);
   }
+
   state.learningBank = nextBank;
   persistLearningBank(nextBank);
 
-  // Best-effort sync to backend ledger as well
-  try {
-    await submitActiveLearningFeedback(state.apiBaseUrl, srcName, edited);
-  } catch {
-    // local accumulator already saved safely
+  for (const [srcName, cells] of byFile.entries()) {
+    try {
+      await submitActiveLearningFeedback(state.apiBaseUrl, srcName, cells);
+    } catch {
+      // local accumulator already saved safely
+    }
   }
 
   state.savingAl = false;
   state.toast = {
     type: "ok",
-    text: `수정 오답 ${edited.length}건을 저장했습니다 (누적 ${state.learningBank.length} / 100건).`,
+    text: `수정 오답 ${allEdits.length}건을 저장했습니다 (누적 ${state.learningBank.length} / 100건).`,
   };
   render();
 }
 
 function handleExportLearningJson(): void {
-  if (state.learningBank.length === 0) return;
-  const payload = {
-    exported_at: new Date().toISOString(),
-    count: state.learningBank.length,
-    samples: state.learningBank,
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  if (!state.learningBank.length) return;
+  const blob = new Blob(
+    [JSON.stringify({ exported_at: new Date().toISOString(), count: state.learningBank.length, samples: state.learningBank }, null, 2)],
+    { type: "application/json" }
+  );
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -451,33 +601,30 @@ function handleExportLearningJson(): void {
 }
 
 function handleCellKeyNav(e: KeyboardEvent, row: number, col: number): void {
-  if (!state.result) return;
+  const active = getActiveItem();
+  if (!active?.result) return;
   let nextR = row;
   let nextC = col;
   if (e.key === "Enter") {
     e.preventDefault();
-    nextR = row + 1 < state.result.rows ? row + 1 : 0;
-    if (nextR === 0 && col + 1 < state.result.cols) nextC = col + 1;
+    nextR = row + 1 < active.result.rows ? row + 1 : 0;
+    if (nextR === 0 && col + 1 < active.result.cols) nextC = col + 1;
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
-    nextR = Math.min(state.result.rows - 1, row + 1);
+    nextR = Math.min(active.result.rows - 1, row + 1);
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     nextR = Math.max(0, row - 1);
   } else {
     return;
   }
-  const target = state.cells.find((c) => c.row === nextR && c.col === nextC);
+  const target = active.cells.find((c) => c.row === nextR && c.col === nextC);
   if (target) selectCell(target.cell_id, true);
 }
 
 function renderStatusDot(): string {
-  if (state.healthLoading) {
-    return `<span class="status-dot-pill"><span class="dot dot-warn"></span>연결 중</span>`;
-  }
-  if (state.health?.status === "ok") {
-    return `<span class="status-dot-pill"><span class="dot dot-ok"></span>준비됨</span>`;
-  }
+  if (state.healthLoading) return `<span class="status-dot-pill"><span class="dot dot-warn"></span>연결 중</span>`;
+  if (state.health?.status === "ok") return `<span class="status-dot-pill"><span class="dot dot-ok"></span>준비됨</span>`;
   return `<span class="status-dot-pill"><span class="dot dot-err"></span>오프라인</span>`;
 }
 
@@ -508,7 +655,6 @@ function renderUploadHero(): string {
   return `
     <div class="upload-hero">
       <div class="dropzone" id="dropzone" role="button" tabindex="0">
-        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
         <div class="drop-icon" aria-hidden="true">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -517,35 +663,96 @@ function renderUploadHero(): string {
           </svg>
         </div>
         <p class="drop-title">손글씨 숫자 사진을 올려주세요</p>
-        <p class="drop-hint">드래그 · 클릭 · <span class="mono">Ctrl+V</span> 붙여넣기 즉시 자동 인식</p>
+        <p class="drop-hint">여러 장 동시 드래그 · 선택 · <span class="mono">Ctrl+V</span> 붙여넣기 지원 (최대 50장)</p>
         <div class="drop-actions">
-          <button type="button" class="btn btn-primary" id="btn-pick-file">사진 선택</button>
-          <button type="button" class="btn btn-ghost" id="btn-sample">샘플 표로 체험</button>
+          <button type="button" class="btn btn-primary" id="btn-pick-file">사진 선택 (여러 장 가능)</button>
+          <button type="button" class="btn btn-ghost" id="btn-sample-batch">샘플 2장 체험</button>
         </div>
       </div>
     </div>
   `;
 }
 
-function renderLoading(): string {
+function renderQueueBar(): string {
+  const doneCount = state.items.filter((x) => x.status === "done").length;
+  const totalCount = state.items.length;
+  const pendingCount = state.items.filter((x) => x.status === "queued" || x.status === "processing").length;
+
+  const pills = state.items
+    .map((item) => {
+      const isAct = item.id === getActiveItem()?.id;
+      let badgeHtml = "";
+      if (item.status === "processing") {
+        badgeHtml = `<span class="queue-badge qb-run"><span class="mini-spin"></span></span>`;
+      } else if (item.status === "queued") {
+        badgeHtml = `<span class="queue-badge qb-run">대기</span>`;
+      } else if (item.status === "error") {
+        badgeHtml = `<span class="queue-badge qb-err">오류</span>`;
+      } else {
+        const lowN = item.cells.filter((c) => c.needs_review && !c.edited).length;
+        badgeHtml = `<span class="queue-badge ${lowN > 0 ? "qb-warn" : "qb-ok"}" data-qbadge="${esc(item.id)}">${
+          lowN > 0 ? `확인 ${lowN}` : "완료"
+        }</span>`;
+      }
+      return `
+        <div class="queue-item ${isAct ? "active" : ""}" data-select-item="${esc(item.id)}" role="button" tabindex="0">
+          <img src="${item.previewUrl}" alt="" class="queue-thumb" />
+          <span class="queue-name" title="${esc(item.file.name)}">${esc(item.file.name)}</span>
+          ${badgeHtml}
+          <button type="button" class="queue-remove" data-remove-item="${esc(item.id)}" aria-label="삭제">✕</button>
+        </div>`;
+    })
+    .join("");
+
   return `
-    <div class="loading-card">
-      <div class="spinner"></div>
-      <p class="loading-title">숫자를 읽고 있습니다...</p>
-      <p class="loading-sub">${esc(state.selectedFile?.name || "")}</p>
+    <div class="queue-bar">
+      <div class="queue-strip">${pills}</div>
+      <div class="queue-actions">
+        ${
+          pendingCount > 0
+            ? `<span class="stat-chip mono">${doneCount}/${totalCount} 완료</span>`
+            : `<span class="stat-chip mono">총 ${totalCount}장</span>`
+        }
+        <button type="button" class="btn btn-primary btn-sm" id="btn-add-more">+ 사진 추가</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-all">전체 비우기</button>
+      </div>
     </div>
   `;
 }
 
-function renderWorkspace(): string {
-  const res = state.result!;
+function renderActiveItemBody(item: BatchItem): string {
+  if (item.status === "queued" || item.status === "processing") {
+    return `
+      <div class="loading-card">
+        <div class="spinner"></div>
+        <p class="loading-title">${item.status === "processing" ? "숫자를 읽고 있습니다..." : "인식 대기 중..."}</p>
+        <p class="loading-sub">${esc(item.file.name)}</p>
+      </div>
+    `;
+  }
+
+  if (item.status === "error" || !item.result) {
+    return `
+      <div class="loading-card">
+        <p class="loading-title" style="color:var(--err-text)">인식에 실패했습니다</p>
+        <p class="loading-sub">${esc(item.error || "알 수 없는 오류")}</p>
+        <div style="margin-top:16px">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-retry-item">다시 인식</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const res = item.result;
   const map = new Map<string, CellResult>();
-  for (const c of state.cells) map.set(`${c.row}:${c.col}`, c);
+  for (const c of item.cells) map.set(`${c.row}:${c.col}`, c);
 
-  const lowN = state.cells.filter((c) => c.needs_review && !c.edited).length;
-  const edN = state.cells.filter((c) => c.edited).length;
+  const lowN = item.cells.filter((c) => c.needs_review && !c.edited).length;
+  const edN = item.cells.filter((c) => c.edited).length;
+  const doneCount = state.items.filter((x) => x.status === "done" && x.result).length;
+  const totalEdN = getAllEditedEntries().length;
 
-  const boxes = state.cells
+  const boxes = item.cells
     .map((c) => {
       const [x1, y1, x2, y2] = c.bbox;
       const left = (x1 / res.image_width) * 100;
@@ -555,7 +762,7 @@ function renderWorkspace(): string {
       const cls = [
         "bbox",
         c.edited ? "box-edited" : c.needs_review ? "box-warn" : "",
-        state.selectedCellId === c.cell_id ? "box-selected" : "",
+        item.selectedCellId === c.cell_id ? "box-selected" : "",
       ]
         .filter(Boolean)
         .join(" ");
@@ -578,7 +785,7 @@ function renderWorkspace(): string {
         warn ? "is-warn" : "",
         cell.edited ? "is-edited" : "",
         inv ? "is-invalid" : "",
-        state.selectedCellId === cell.cell_id ? "is-selected" : "",
+        item.selectedCellId === cell.cell_id ? "is-selected" : "",
         dim ? "is-dimmed" : "",
       ]
         .filter(Boolean)
@@ -600,14 +807,14 @@ function renderWorkspace(): string {
     return `<tr><th class="row-hdr">${r + 1}</th>${tds}</tr>`;
   }).join("");
 
-  const editedList = state.cells.filter((c) => c.edited);
+  const allEdited = getAllEditedEntries();
   const bankN = state.learningBank.length;
   const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
 
   return `
     <div class="action-bar">
       <div class="action-left">
-        <span class="stat-chip mono">${res.rows}×${res.cols} (${state.cells.length}칸)</span>
+        <span class="stat-chip mono">${res.rows}×${res.cols} (${item.cells.length}칸)</span>
         <span class="stat-chip ${lowN > 0 ? "stat-chip-warn" : "stat-chip-ok"}">
           확인 필요 <strong id="stat-low" class="mono">${lowN}</strong>
         </span>
@@ -622,11 +829,17 @@ function renderWorkspace(): string {
         </button>
       </div>
       <div class="action-right">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-new-photo">다른 사진</button>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-tsv">표 복사</button>
-        <button type="button" class="btn btn-success btn-sm" id="btn-export-xlsx" ${state.exporting ? "disabled" : ""}>
-          ${state.exporting ? "생성 중..." : "엑셀(.xlsx) 다운로드"}
-        </button>
+        ${
+          doneCount > 1
+            ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>현재 시트만</button>
+               <button type="button" class="btn btn-success btn-sm" id="btn-export-batch" ${state.exporting ? "disabled" : ""}>
+                 ${state.exporting ? "생성 중..." : `통합 엑셀(.xlsx) 다운로드 (${doneCount}장)`}
+               </button>`
+            : `<button type="button" class="btn btn-success btn-sm" id="btn-export-single" ${state.exporting ? "disabled" : ""}>
+                 ${state.exporting ? "생성 중..." : "엑셀(.xlsx) 다운로드"}
+               </button>`
+        }
       </div>
     </div>
 
@@ -634,11 +847,11 @@ function renderWorkspace(): string {
       <section class="panel">
         <div class="panel-head">
           <span>원본 이미지</span>
-          <span class="mono" style="font-size:0.75rem;color:var(--muted)">${esc(state.selectedFile?.name || "")}</span>
+          <span class="mono" style="font-size:0.75rem;color:var(--muted)">${esc(item.file.name)}</span>
         </div>
         <div class="panel-body">
           <div class="overlay-stage">
-            <img src="${state.previewUrl || ""}" alt="원본 이미지" class="overlay-img" />
+            <img src="${item.previewUrl}" alt="원본 이미지" class="overlay-img" />
             <div class="overlay-boxes">${boxes}</div>
           </div>
         </div>
@@ -674,27 +887,23 @@ function renderWorkspace(): string {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-primary btn-sm" id="btn-save-learning" ${
-            edN === 0 || state.savingAl ? "disabled" : ""
-          }>${state.savingAl ? "저장 중..." : `수정 ${edN}건 오답 저장`}</button>
+            totalEdN === 0 || state.savingAl ? "disabled" : ""
+          }>${state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`}</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""}>
             학습 JSON 받기 (${bankN})
           </button>
-          ${
-            bankN > 0
-              ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-learning">비우기</button>`
-              : ""
-          }
+          ${bankN > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-learning">비우기</button>` : ""}
         </div>
       </div>
       ${
-        editedList.length > 0
-          ? `<div class="al-chips">${editedList
+        allEdited.length > 0
+          ? `<div class="al-chips">${allEdited
               .slice(0, 8)
               .map(
-                (c) => `
+                ({ cell }) => `
               <span class="al-chip">
-                ${c.crop_base64 ? `<img src="${c.crop_base64}" alt="" />` : ""}
-                <span class="mono"><span class="strike">${esc(c.original_text || "")}</span> → <strong>${esc(c.text)}</strong></span>
+                ${cell.crop_base64 ? `<img src="${cell.crop_base64}" alt="" />` : ""}
+                <span class="mono"><span class="strike">${esc(cell.original_text || "")}</span> → <strong>${esc(cell.text)}</strong></span>
               </span>`
               )
               .join("")}</div>`
@@ -708,7 +917,10 @@ function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
 
+  const active = getActiveItem();
+
   root.innerHTML = `
+    <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
     <header class="header">
       <div class="header-inner">
         <div class="brand">
@@ -739,7 +951,7 @@ function render(): void {
       </div>
     </header>
 
-    <main class="main">
+    <main class="main" id="drop-surface">
       ${renderSettingsDrawer()}
       ${
         state.toast
@@ -749,15 +961,23 @@ function render(): void {
             </div>`
           : ""
       }
-      ${state.loading ? renderLoading() : state.result ? renderWorkspace() : renderUploadHero()}
+      ${active ? `${renderQueueBar()}${renderActiveItemBody(active)}` : renderUploadHero()}
     </main>
   `;
 
-  if (state.result) updateFocusStrip();
+  if (active?.result) updateFocusStrip();
   bindEvents();
 }
 
 function bindEvents(): void {
+  const fileInput = document.getElementById("file-input") as HTMLInputElement | null;
+  fileInput?.addEventListener("change", () => {
+    if (fileInput.files?.length) {
+      void enqueueFiles(fileInput.files);
+      fileInput.value = "";
+    }
+  });
+
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = !state.showSettings;
     render();
@@ -778,14 +998,14 @@ function bindEvents(): void {
     if (rangeIn) state.confidenceThreshold = parseFloat(rangeIn.value);
     state.showSettings = false;
     await refreshHealth();
-    if (state.selectedFile) await runRecognition();
+    if (state.items.length) await rerunAllItems();
   });
 
   document.getElementById("threshold-range")?.addEventListener("input", (e) => {
     const val = parseFloat((e.target as HTMLInputElement).value);
     state.confidenceThreshold = val;
-    const labelSpan = (e.target as HTMLInputElement).nextElementSibling;
-    if (labelSpan) labelSpan.textContent = `${Math.round(val * 100)}%`;
+    const lbl = (e.target as HTMLInputElement).nextElementSibling;
+    if (lbl) lbl.textContent = `${Math.round(val * 100)}%`;
   });
 
   document.getElementById("btn-dismiss-toast")?.addEventListener("click", () => {
@@ -798,53 +1018,79 @@ function bindEvents(): void {
       const next = btn.dataset.mode as RecognitionMode;
       if (state.mode === next) return;
       state.mode = next;
-      if (state.selectedFile) {
-        await runRecognition();
-      } else {
-        render();
-      }
+      if (state.items.length) await rerunAllItems();
+      else render();
     });
   });
 
-  // Upload hero bindings
-  const fileInput = document.getElementById("file-input") as HTMLInputElement | null;
-  fileInput?.addEventListener("change", () => {
-    const f = fileInput.files?.[0];
-    if (f) void acceptFileAndRecognize(f);
-  });
-
+  // Dropzone & global main drop target (add more images anytime by dropping!)
   const dropzone = document.getElementById("dropzone");
   dropzone?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).closest("button")) return;
     fileInput?.click();
   });
-  dropzone?.addEventListener("dragover", (e) => {
+
+  const dropSurface = document.getElementById("drop-surface");
+  dropSurface?.addEventListener("dragover", (e) => {
     e.preventDefault();
-    dropzone.classList.add("dragging");
+    dropzone?.classList.add("dragging");
   });
-  dropzone?.addEventListener("dragleave", () => dropzone.classList.remove("dragging"));
-  dropzone?.addEventListener("drop", (e) => {
+  dropSurface?.addEventListener("dragleave", (e) => {
+    if (e.target === dropSurface) dropzone?.classList.remove("dragging");
+  });
+  dropSurface?.addEventListener("drop", (e) => {
     e.preventDefault();
-    dropzone.classList.remove("dragging");
-    const f = e.dataTransfer?.files?.[0];
-    if (f) void acceptFileAndRecognize(f);
+    dropzone?.classList.remove("dragging");
+    if (e.dataTransfer?.files?.length) void enqueueFiles(e.dataTransfer.files);
   });
 
   document.getElementById("btn-pick-file")?.addEventListener("click", () => fileInput?.click());
-  document.getElementById("btn-sample")?.addEventListener("click", async () => {
-    const f = await buildSampleLabSheetFile();
-    await acceptFileAndRecognize(f);
+  document.getElementById("btn-add-more")?.addEventListener("click", () => fileInput?.click());
+  document.getElementById("btn-reset-all")?.addEventListener("click", resetAll);
+
+  document.getElementById("btn-sample-batch")?.addEventListener("click", async () => {
+    const files = await Promise.all(SAMPLE_MATRICES.map((s) => buildSampleFile(s.name, s.rows)));
+    await enqueueFiles(files);
   });
 
-  // Workspace bindings
-  document.getElementById("btn-new-photo")?.addEventListener("click", resetToUpload);
+  // Queue strip selection & removal
+  document.querySelectorAll<HTMLElement>("[data-select-item]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("[data-remove-item]")) return;
+      const id = el.dataset.selectItem;
+      if (id && state.activeItemId !== id) {
+        state.activeItemId = id;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-remove-item]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.removeItem;
+      if (id) removeItem(id);
+    });
+  });
+
+  document.getElementById("btn-retry-item")?.addEventListener("click", async () => {
+    const active = getActiveItem();
+    if (!active) return;
+    active.status = "queued";
+    active.error = null;
+    render();
+    await processQueue();
+  });
+
+  // Workspace controls
   document.getElementById("btn-jump-review")?.addEventListener("click", jumpToNextReviewCell);
   document.getElementById("btn-toggle-focus")?.addEventListener("click", () => {
     state.onlyReviewFocus = !state.onlyReviewFocus;
     render();
   });
-  document.getElementById("btn-copy-tsv")?.addEventListener("click", () => void copyTableToClipboard());
-  document.getElementById("btn-export-xlsx")?.addEventListener("click", () => void handleDownloadExcel());
+  document.getElementById("btn-copy-tsv")?.addEventListener("click", () => void copyCurrentTable());
+  document.getElementById("btn-export-single")?.addEventListener("click", () => void handleDownloadSingleExcel());
+  document.getElementById("btn-export-batch")?.addEventListener("click", () => void handleDownloadBatchExcel());
 
   document.querySelectorAll<HTMLElement>("[data-bbox-id]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -860,7 +1106,8 @@ function bindEvents(): void {
     inp.addEventListener("focus", () => selectCell(id, false));
     inp.addEventListener("keydown", (e) => handleCellKeyNav(e, r, c));
     inp.addEventListener("input", () => {
-      const cell = state.cells.find((x) => x.cell_id === id);
+      const active = getActiveItem();
+      const cell = active?.cells.find((x) => x.cell_id === id);
       if (!cell) return;
       const orig = cell.original_text ?? cell.text;
       cell.text = inp.value;
@@ -878,20 +1125,21 @@ function bindEvents(): void {
   });
 }
 
-// Global clipboard paste (Ctrl+V) support for instant screenshot-to-Excel workflow
+// Global Ctrl+V image paste appends directly to the batch
 window.addEventListener("paste", (e) => {
   if (document.activeElement?.tagName === "INPUT") return;
   const items = e.clipboardData?.items;
   if (!items) return;
+  const files: File[] = [];
   for (const item of Array.from(items)) {
     if (item.type.startsWith("image/")) {
-      const file = item.getAsFile();
-      if (file) {
-        e.preventDefault();
-        void acceptFileAndRecognize(file);
-        return;
-      }
+      const f = item.getAsFile();
+      if (f) files.push(f);
     }
+  }
+  if (files.length) {
+    e.preventDefault();
+    void enqueueFiles(files);
   }
 });
 
