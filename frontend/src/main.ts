@@ -17,6 +17,7 @@ import { isTutorialDismissed, tutorial } from "./tutorial";
 import type {
   ActiveLearningStats,
   CellResult,
+  CellType,
   HealthResponse,
   RecognitionMode,
   RecognitionResponse,
@@ -123,6 +124,8 @@ interface AppState {
 }
 
 let itemSeq = 1;
+let manualCellSeq = 1;
+let tutorialAutoShownThisSession = false;
 
 function isTrustedRemoteApiUrl(url: string): boolean {
   try {
@@ -408,11 +411,13 @@ function isCellExcludedFromTraining(c: CellResult): boolean {
   return Boolean(
     c.trainable === false ||
       c.is_ditto ||
+      c.is_manual ||
       c.exclude_from_training ||
       orig === "↓" ||
       orig === "|" ||
       reason.includes("ditto") ||
-      reason.includes("vertical_arrow")
+      reason.includes("vertical_arrow") ||
+      reason.includes("manual")
   );
 }
 
@@ -676,14 +681,20 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
   }
   state.toast = rejected > 0 ? { type: "err", text: `지원 형식/용량 초과 파일 ${rejected}장은 제외되었습니다.` } : null;
   render();
-  if (wasEmpty && !isTutorialDismissed() && !tutorial.isOpen()) {
-    window.setTimeout(() => {
-      if (state.authenticated && state.items.length > 0 && !isTutorialDismissed() && !tutorial.isOpen()) {
-        openTutorial(0);
-      }
-    }, 260);
-  }
   await processQueue();
+}
+
+function maybeAutoOpenTutorialAfterRecognition(): void {
+  if (tutorialAutoShownThisSession || isTutorialDismissed() || tutorial.isOpen()) return;
+  const hasDone = state.items.some((x) => x.status === "done" && x.result);
+  if (!hasDone || !state.authenticated) return;
+  tutorialAutoShownThisSession = true;
+  window.setTimeout(() => {
+    const stillHasDone = state.items.some((x) => x.status === "done" && x.result);
+    if (state.authenticated && stillHasDone && !isTutorialDismissed() && !tutorial.isOpen()) {
+      openTutorial(0);
+    }
+  }, 260);
 }
 
 async function processQueue(): Promise<void> {
@@ -724,12 +735,19 @@ async function processQueue(): Promise<void> {
         const firstNonEmpty = next.cells.find((c) => c.cell_type !== "empty");
         next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
         next.status = "done";
+        const curActive = getActiveItem();
+        if (!curActive || curActive.status !== "done") {
+          state.activeItemId = next.id;
+        }
       } catch (err) {
         if (!state.items.some((x) => x.id === next.id)) continue;
         next.status = "error";
         next.error = err instanceof Error ? err.message : "인식 실패";
       }
       render();
+      if (next.status === "done") {
+        maybeAutoOpenTutorialAfterRecognition();
+      }
     }
   };
 
@@ -820,9 +838,18 @@ function selectCell(cellId: string, focusInput = false, scrollImage = true): voi
   });
   updateFocusStrip();
   const confirmSelBtn = document.getElementById("btn-confirm-active-cell") as HTMLButtonElement | null;
+  const sel = active.cells.find((c) => c.cell_id === cellId);
   if (confirmSelBtn) {
-    const sel = active.cells.find((c) => c.cell_id === cellId);
     confirmSelBtn.disabled = !(sel && isCellPendingReview(sel));
+  }
+  const splitBtn = document.getElementById("btn-split-cell") as HTMLButtonElement | null;
+  if (splitBtn) {
+    const rSpan = Math.max(1, sel?.row_span ?? 1);
+    const cSpan = Math.max(1, sel?.col_span ?? 1);
+    const canSplit = Boolean(sel && (rSpan > 1 || cSpan > 1));
+    splitBtn.disabled = !canSplit;
+    splitBtn.textContent = canSplit ? `⊞ 칸 나누기 (${rSpan}×${cSpan})` : "⊞ 칸 나누기";
+    splitBtn.classList.toggle("is-accent", canSplit);
   }
   if (scrollImage) {
     scrollSelectedBboxIntoView(cellId);
@@ -894,6 +921,238 @@ function clearCellValue(cellId: string): void {
   syncCellVisual(cell);
 }
 
+function renderPreservingScroll(focusCellId?: string, scrollToEdge?: "bottom" | "right"): void {
+  const tw = document.getElementById("table-wrap");
+  const imgS = document.getElementById("image-scroller");
+  const savedTableTop = tw?.scrollTop ?? 0;
+  const savedTableLeft = tw?.scrollLeft ?? 0;
+  const savedImgTop = imgS?.scrollTop ?? 0;
+  const savedImgLeft = imgS?.scrollLeft ?? 0;
+
+  render();
+
+  const nextTw = document.getElementById("table-wrap");
+  if (nextTw) {
+    nextTw.scrollTop = scrollToEdge === "bottom" ? nextTw.scrollHeight : savedTableTop;
+    nextTw.scrollLeft = scrollToEdge === "right" ? nextTw.scrollWidth : savedTableLeft;
+  }
+  const nextImgS = document.getElementById("image-scroller");
+  if (nextImgS) {
+    nextImgS.scrollTop = savedImgTop;
+    nextImgS.scrollLeft = savedImgLeft;
+  }
+  if (focusCellId) {
+    selectCell(focusCellId, true, false);
+  }
+}
+
+function buildCoveredSlotSet(cells: CellResult[]): Set<string> {
+  const covered = new Set<string>();
+  for (const c of cells) {
+    const rSpan = Math.max(1, c.row_span ?? 1);
+    const cSpan = Math.max(1, c.col_span ?? 1);
+    for (let rr = c.row; rr < c.row + rSpan; rr++) {
+      for (let cc = c.col; cc < c.col + cSpan; cc++) {
+        covered.add(`${rr}:${cc}`);
+      }
+    }
+  }
+  return covered;
+}
+
+function countMissingSlots(active: BatchItem): number {
+  if (!active.result) return 0;
+  const covered = buildCoveredSlotSet(active.cells);
+  let missing = 0;
+  for (let r = 0; r < active.result.rows; r++) {
+    for (let c = 0; c < active.result.cols; c++) {
+      if (!covered.has(`${r}:${c}`)) missing++;
+    }
+  }
+  return missing;
+}
+
+function makeManualCell(r: number, c: number, cellType: CellType = "number"): CellResult {
+  return {
+    cell_id: `manual_r${r}_c${c}_${manualCellSeq++}`,
+    row: r,
+    col: c,
+    row_span: 1,
+    col_span: 1,
+    cell_type: cellType,
+    bbox: [0, 0, 0, 0],
+    text: "",
+    numeric_value: null,
+    confidence: 1.0,
+    char_confidences: [],
+    needs_review: false,
+    review_reason: "manual_cell",
+    crop_base64: null,
+    edited: false,
+    confirmed: false,
+    original_text: "",
+    is_ditto: false,
+    is_manual: true,
+    trainable: false,
+    exclude_from_training: true,
+  };
+}
+
+function sortActiveCells(active: BatchItem): void {
+  active.cells.sort((a, b) => (a.row !== b.row ? a.row - b.row : a.col - b.col));
+  if (active.result) {
+    active.result.total_cells = active.cells.length;
+  }
+}
+
+function createManualCellAt(r: number, c: number, focusInput = true): CellResult | null {
+  const active = getActiveItem();
+  if (!active?.result) return null;
+  if (r < 0 || c < 0 || r >= active.result.rows || c >= active.result.cols) return null;
+  const covered = buildCoveredSlotSet(active.cells);
+  if (covered.has(`${r}:${c}`)) {
+    const existing = active.cells.find(
+      (cell) =>
+        r >= cell.row &&
+        r < cell.row + Math.max(1, cell.row_span ?? 1) &&
+        c >= cell.col &&
+        c < cell.col + Math.max(1, cell.col_span ?? 1)
+    );
+    if (existing && focusInput) selectCell(existing.cell_id, true, false);
+    return existing ?? null;
+  }
+  const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
+  const created = makeManualCell(r, c, sameRowHeader ? "header" : "number");
+  active.cells.push(created);
+  sortActiveCells(active);
+  active.selectedCellId = created.cell_id;
+  renderPreservingScroll(focusInput ? created.cell_id : undefined);
+  return created;
+}
+
+function fillAllMissingSlots(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const covered = buildCoveredSlotSet(active.cells);
+  let firstCreatedId: string | null = null;
+  let added = 0;
+  for (let r = 0; r < active.result.rows; r++) {
+    const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
+    for (let c = 0; c < active.result.cols; c++) {
+      if (covered.has(`${r}:${c}`)) continue;
+      const cell = makeManualCell(r, c, sameRowHeader ? "header" : "number");
+      active.cells.push(cell);
+      if (!firstCreatedId) firstCreatedId = cell.cell_id;
+      added++;
+    }
+  }
+  if (added === 0) return;
+  sortActiveCells(active);
+  if (firstCreatedId) active.selectedCellId = firstCreatedId;
+  state.toast = {
+    type: "ok",
+    text: `인식 누락 빈 칸 ${added}개를 입력 가능한 칸으로 생성했습니다. (엑셀 반영 · AI 학습 제외)`,
+  };
+  renderPreservingScroll(firstCreatedId ?? undefined);
+}
+
+function splitMergedCell(cellId: string): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const cell = active.cells.find((x) => x.cell_id === cellId);
+  if (!cell) return;
+  const rSpan = Math.max(1, cell.row_span ?? 1);
+  const cSpan = Math.max(1, cell.col_span ?? 1);
+  if (rSpan <= 1 && cSpan <= 1) return;
+
+  const r0 = cell.row;
+  const c0 = cell.col;
+  const childType: CellType = cell.cell_type === "header" ? "header" : "number";
+
+  cell.row_span = 1;
+  cell.col_span = 1;
+  cell.is_manual = true;
+  cell.trainable = false;
+  cell.exclude_from_training = true;
+  cell.crop_base64 = null;
+  cell.needs_review = false;
+  cell.review_reason = "manual_split";
+
+  for (let rr = r0; rr < r0 + rSpan; rr++) {
+    for (let cc = c0; cc < c0 + cSpan; cc++) {
+      if (rr === r0 && cc === c0) continue;
+      active.cells.push(makeManualCell(rr, cc, childType));
+    }
+  }
+  sortActiveCells(active);
+  active.selectedCellId = cell.cell_id;
+  state.toast = {
+    type: "ok",
+    text: `병합된 ${rSpan}×${cSpan} 칸을 ${rSpan * cSpan}개 개별 칸으로 나누었습니다.`,
+  };
+  renderPreservingScroll(cell.cell_id);
+}
+
+function addTableRow(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  if (active.result.rows >= 500) {
+    setToast("err", "최대 500행까지 추가할 수 있습니다.");
+    return;
+  }
+  const newRow = active.result.rows;
+  active.result.rows += 1;
+  const selCol = active.cells.find((x) => x.cell_id === active.selectedCellId)?.col ?? 0;
+  let focusId: string | null = null;
+  for (let c = 0; c < active.result.cols; c++) {
+    const cell = makeManualCell(newRow, c, "number");
+    active.cells.push(cell);
+    if (c === Math.min(selCol, Math.max(0, active.result.cols - 1))) {
+      focusId = cell.cell_id;
+    }
+  }
+  sortActiveCells(active);
+  if (focusId) active.selectedCellId = focusId;
+  state.toast = { type: "ok", text: `${newRow + 1}행을 추가했습니다.` };
+  renderPreservingScroll(focusId ?? undefined, "bottom");
+}
+
+function addTableColumn(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  if (active.result.cols >= 100) {
+    setToast("err", "최대 100열까지 추가할 수 있습니다.");
+    return;
+  }
+  const newCol = active.result.cols;
+  active.result.cols += 1;
+  const selRow = active.cells.find((x) => x.cell_id === active.selectedCellId)?.row ?? 0;
+  let focusId: string | null = null;
+  for (let r = 0; r < active.result.rows; r++) {
+    const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
+    const cell = makeManualCell(r, newCol, sameRowHeader ? "header" : "number");
+    active.cells.push(cell);
+    if (r === Math.min(selRow, Math.max(0, active.result.rows - 1))) {
+      focusId = cell.cell_id;
+    }
+  }
+  sortActiveCells(active);
+  if (focusId) active.selectedCellId = focusId;
+  state.toast = { type: "ok", text: `${newCol + 1}열을 추가했습니다.` };
+  renderPreservingScroll(focusId ?? undefined, "right");
+}
+
+function deleteManualCell(cellId: string): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const idx = active.cells.findIndex((x) => x.cell_id === cellId);
+  if (idx < 0 || !active.cells[idx].is_manual) return;
+  active.cells.splice(idx, 1);
+  sortActiveCells(active);
+  active.selectedCellId = active.cells[Math.max(0, idx - 1)]?.cell_id ?? null;
+  renderPreservingScroll();
+}
+
 function confirmAllRemainingReviewCells(): void {
   const active = getActiveItem();
   if (!active) return;
@@ -924,31 +1183,44 @@ function updateFocusStrip(): void {
     empty: "빈 칸",
   };
   const isDitto = Boolean(sel.is_ditto);
+  const isManual = Boolean(sel.is_manual);
   const isExcluded = isCellExcludedFromTraining(sel);
-  const statusText = sel.edited
-    ? isExcluded
-      ? "수정됨 (학습 제외)"
-      : "수정됨"
-    : isDitto
-      ? "↓ 화살표 자동 채움"
-      : confirmed
-        ? `✓ 맞음 확인됨 · ${(sel.confidence * 100).toFixed(1)}%`
-        : sel.cell_type === "empty"
-          ? "빈 칸"
-          : pending
-            ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
-            : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
+  const rSpan = Math.max(1, sel.row_span ?? 1);
+  const cSpan = Math.max(1, sel.col_span ?? 1);
+  const isMerged = rSpan > 1 || cSpan > 1;
+  const statusText = isManual
+    ? sel.edited
+      ? "✎ 직접 입력됨 (학습 제외)"
+      : "✎ 직접 만든 칸"
+    : sel.edited
+      ? isExcluded
+        ? "수정됨 (학습 제외)"
+        : "수정됨"
+      : isDitto
+        ? "↓ 화살표 자동 채움"
+        : confirmed
+          ? `✓ 맞음 확인됨 · ${(sel.confidence * 100).toFixed(1)}%`
+          : sel.cell_type === "empty"
+            ? "빈 칸"
+            : pending
+              ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
+              : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
   const statusCls = pending
     ? "is-warn-txt"
     : isDitto
       ? "is-ditto-txt"
-      : sel.edited
+      : sel.edited || isManual
         ? "is-edit-txt"
         : confirmed
           ? "is-ok-txt"
           : "";
-  const spanLabel =
-    sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span})` : "";
+  const spanLabel = isMerged ? ` (${rSpan}×${cSpan})` : "";
+
+  const splitActionHtml = isMerged
+    ? `<div class="focus-actions">
+         <button type="button" class="btn btn-primary btn-xs w-full" id="btn-focus-split-cell" title="병합된 셀을 개별 칸으로 분리해 각각 입력">⊞ 병합 칸 나누기 (${rSpan}×${cSpan} → ${rSpan * cSpan}칸)</button>
+       </div>`
+    : "";
 
   let actionsHtml = "";
   if (pending) {
@@ -966,6 +1238,13 @@ function updateFocusStrip(): void {
         <button type="button" class="btn btn-ghost btn-xs" id="btn-unconfirm-cell" title="확인 표시 되돌리기">↺ 취소</button>
       </div>
     `;
+  } else if (isManual) {
+    actionsHtml = `
+      <div class="focus-actions">
+        ${sel.text.trim() !== "" ? `<button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-clear-cell">비우기</button>` : ""}
+        <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-delete-manual-cell" title="직접 추가한 이 칸 삭제">이 칸 삭제</button>
+      </div>
+    `;
   } else if (sel.text.trim() !== "") {
     actionsHtml = `
       <div class="focus-actions">
@@ -974,8 +1253,9 @@ function updateFocusStrip(): void {
     `;
   }
 
-  const trainGuardHtml =
-    isDitto || sel.trainable === false
+  const trainGuardHtml = isManual
+    ? `<div class="focus-manual-note">✎ 직접 만든 칸 · 엑셀에 그대로 반영 (AI 학습 제외)</div>`
+    : isDitto || sel.trainable === false
       ? `<div class="focus-ditto-note">↓ 위 칸 화살표(동일값) · AI 숫자 학습 자동 제외</div>`
       : sel.edited || (sel.confirmed && sel.needs_review)
         ? `<label class="al-exclude-toggle" title="화살표(↓)·동일기호(〃) 등 실제 숫자가 아닌 기호일 때 체크하면 AI 학습에서 제외됩니다">
@@ -996,12 +1276,15 @@ function updateFocusStrip(): void {
       ${sel.edited && sel.original_text ? `<span class="focus-orig mono">원본 ${esc(sel.original_text)}</span>` : ""}
     </div>
     ${trainGuardHtml}
+    ${splitActionHtml}
     ${actionsHtml}
   `;
 
   document.getElementById("btn-confirm-cell")?.addEventListener("click", () => confirmCell(sel.cell_id, true));
   document.getElementById("btn-unconfirm-cell")?.addEventListener("click", () => unconfirmCell(sel.cell_id));
   document.getElementById("btn-clear-cell")?.addEventListener("click", () => clearCellValue(sel.cell_id));
+  document.getElementById("btn-focus-split-cell")?.addEventListener("click", () => splitMergedCell(sel.cell_id));
+  document.getElementById("btn-delete-manual-cell")?.addEventListener("click", () => deleteManualCell(sel.cell_id));
   document.getElementById("chk-exclude-training")?.addEventListener("change", (ev) => {
     sel.exclude_from_training = (ev.target as HTMLInputElement).checked;
     syncCellVisual(sel);
@@ -1087,6 +1370,9 @@ function syncCellVisual(cell: CellResult): void {
       } else if (cell.is_ditto && !warn) {
         dot.className = "cell-flag flag-ditto";
         dot.textContent = "↓";
+      } else if (cell.is_manual) {
+        dot.className = "cell-flag flag-manual";
+        dot.textContent = "+";
       } else if (confirmed) {
         dot.className = "cell-flag flag-ok";
         dot.textContent = "✓";
@@ -1236,26 +1522,33 @@ function handleCellKeyNav(e: KeyboardEvent, row: number, col: number, cellId: st
   }
   if (e.target instanceof HTMLTextAreaElement && e.key === "Enter" && e.shiftKey) return;
 
+  const curCell = active.cells.find((c) => c.cell_id === cellId);
+  const rSpan = Math.max(1, curCell?.row_span ?? 1);
+  const cSpan = Math.max(1, curCell?.col_span ?? 1);
+
   let nextR = row;
   let nextC = col;
+  let allowCreateSlot = false;
   if (e.key === "Enter") {
     e.preventDefault();
-    nextR = row + 1 < active.result.rows ? row + 1 : 0;
-    if (nextR === 0 && col + 1 < active.result.cols) nextC = col + 1;
+    allowCreateSlot = true;
+    nextR = row + rSpan < active.result.rows ? row + rSpan : 0;
+    if (nextR === 0 && col + cSpan < active.result.cols) nextC = col + cSpan;
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
-    nextR = Math.min(active.result.rows - 1, row + 1);
+    nextR = Math.min(active.result.rows - 1, row + rSpan);
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     nextR = Math.max(0, row - 1);
   } else if (e.key === "Tab") {
     e.preventDefault();
+    allowCreateSlot = true;
     if (e.shiftKey) {
       nextC = col - 1 >= 0 ? col - 1 : active.result.cols - 1;
       if (col === 0 && row > 0) nextR = row - 1;
     } else {
-      nextC = col + 1 < active.result.cols ? col + 1 : 0;
-      if (col + 1 >= active.result.cols && row + 1 < active.result.rows) nextR = row + 1;
+      nextC = col + cSpan < active.result.cols ? col + cSpan : 0;
+      if (col + cSpan >= active.result.cols && row + 1 < active.result.rows) nextR = row + 1;
     }
   } else {
     return;
@@ -1266,7 +1559,11 @@ function handleCellKeyNav(e: KeyboardEvent, row: number, col: number, cellId: st
     active.cells.find(
       (c) => nextR >= c.row && nextR < c.row + c.row_span && nextC >= c.col && nextC < c.col + c.col_span
     );
-  if (target) selectCell(target.cell_id, true, true);
+  if (target) {
+    selectCell(target.cell_id, true, true);
+  } else if (allowCreateSlot) {
+    createManualCellAt(nextR, nextC, true);
+  }
 }
 
 function renderStatusDot(): string {
@@ -1625,6 +1922,10 @@ function renderCenterStage(active: BatchItem | null): string {
   for (const c of active.cells) map.set(`${c.row}:${c.col}`, c);
 
   const boxes = active.cells
+    .filter((c) => {
+      const [x1, y1, x2, y2] = c.bbox;
+      return x2 > x1 && y2 > y1;
+    })
     .map((c) => {
       const [x1, y1, x2, y2] = c.bbox;
       const left = (x1 / res.image_width) * 100;
@@ -1665,7 +1966,11 @@ function renderCenterStage(active: BatchItem | null): string {
       if (covered.has(`${r}:${c}`)) continue;
       const cell = map.get(`${r}:${c}`);
       if (!cell) {
-        tds.push(`<td class="cell-empty"></td>`);
+        tds.push(
+          `<td class="cell-empty cell-slot-addable" data-create-slot="${r}:${c}" title="${r + 1}행 ${c + 1}열 · 인식 안 된 빈 칸 (클릭해 새 칸 만들기)">` +
+            `<button type="button" class="slot-add-btn" data-create-slot="${r}:${c}" aria-label="${r + 1}행 ${c + 1}열 새 칸 만들기">+</button>` +
+          `</td>`
+        );
         continue;
       }
       const rSpan = Math.max(1, cell.row_span ?? 1);
@@ -1691,6 +1996,7 @@ function renderCenterStage(active: BatchItem | null): string {
         isMeta ? "is-meta" : "",
         isEmpty ? "is-empty-cell" : "",
         cell.is_ditto ? "is-ditto" : "",
+        cell.is_manual ? "is-manual" : "",
         warn ? "is-warn" : "",
         confirmed ? "is-confirmed" : "",
         cell.edited ? "is-edited" : "",
@@ -1707,11 +2013,13 @@ function renderCenterStage(active: BatchItem | null): string {
           ? `<span class="cell-flag flag-edit"></span>`
           : cell.is_ditto && !warn
             ? `<span class="cell-flag flag-ditto">↓</span>`
-            : confirmed
-              ? `<span class="cell-flag flag-ok">✓</span>`
-              : warn
-                ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
-                : `<span class="cell-flag"></span>`;
+            : cell.is_manual
+              ? `<span class="cell-flag flag-manual">+</span>`
+              : confirmed
+                ? `<span class="cell-flag flag-ok">✓</span>`
+                : warn
+                  ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
+                  : `<span class="cell-flag"></span>`;
 
       const spanAttr = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ""}${cSpan > 1 ? ` colspan="${cSpan}"` : ""}`;
       const useTextarea = cell.text.includes("\n");
@@ -1744,6 +2052,11 @@ function renderCenterStage(active: BatchItem | null): string {
 
   const stageImgSrc = res.upright_image_base64 || active.previewUrl;
   const stageStyle = state.layout.imageFitMode === "contain" ? "" : `width:${state.layout.imageZoomPct}%`;
+  const missingSlotCount = countMissingSlots(active);
+  const selCell = active.cells.find((x) => x.cell_id === active.selectedCellId) ?? null;
+  const selRSpan = Math.max(1, selCell?.row_span ?? 1);
+  const selCSpan = Math.max(1, selCell?.col_span ?? 1);
+  const canSplitSelected = Boolean(selCell && (selRSpan > 1 || selCSpan > 1));
 
   return `
     <div class="split-workspace" id="split-workspace">
@@ -1774,7 +2087,20 @@ function renderCenterStage(active: BatchItem | null): string {
       </div>
 
       <section class="bottom-table-pane" id="bottom-table-pane">
-        <div class="table-wrap">
+        <div class="table-edit-bar" id="table-edit-bar">
+          <div class="table-edit-tools">
+            ${
+              missingSlotCount > 0
+                ? `<button type="button" class="tbl-tool-btn is-accent" id="btn-fill-missing-slots" title="인식이 누락된 빈 칸들을 한 번에 모두 입력 가능하게 생성">+ 누락 칸 모두 생성 (${missingSlotCount})</button>`
+                : ""
+            }
+            <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 칸 나누기 (${selRSpan}×${selCSpan})` : "⊞ 칸 나누기"}</button>
+            <button type="button" class="tbl-tool-btn" id="btn-add-row" title="표 맨 아래에 새 행 추가">+ 행 추가</button>
+            <button type="button" class="tbl-tool-btn" id="btn-add-col" title="표 오른쪽에 새 열 추가">+ 열 추가</button>
+          </div>
+          <span class="table-edit-tip">빈 칸(+) 클릭 시 바로 칸 생성 · 직접 추가 칸은 엑셀만 반영 (AI 학습 제외)</span>
+        </div>
+        <div class="table-wrap" id="table-wrap">
           <table class="sheet-table">
             <thead><tr><th class="row-hdr">#</th>${hdrs}</tr></thead>
             <tbody>${rowsHtml}</tbody>
@@ -2215,6 +2541,27 @@ function bindEvents(): void {
   document.getElementById("btn-copy-tsv")?.addEventListener("click", () => void copyCurrentTable());
   document.getElementById("btn-export-single")?.addEventListener("click", () => void handleDownloadSingleExcel());
   document.getElementById("btn-export-batch")?.addEventListener("click", () => void handleDownloadBatchExcel());
+
+  document.getElementById("btn-fill-missing-slots")?.addEventListener("click", fillAllMissingSlots);
+  document.getElementById("btn-split-cell")?.addEventListener("click", () => {
+    const active = getActiveItem();
+    if (active?.selectedCellId) splitMergedCell(active.selectedCellId);
+  });
+  document.getElementById("btn-add-row")?.addEventListener("click", addTableRow);
+  document.getElementById("btn-add-col")?.addEventListener("click", addTableColumn);
+
+  document.querySelectorAll<HTMLElement>("td[data-create-slot]").forEach((td) => {
+    td.addEventListener("click", () => {
+      const coord = td.dataset.createSlot;
+      if (!coord) return;
+      const [rStr, cStr] = coord.split(":");
+      const r = Number(rStr);
+      const c = Number(cStr);
+      if (Number.isFinite(r) && Number.isFinite(c)) {
+        createManualCellAt(r, c, true);
+      }
+    });
+  });
 
   document.querySelectorAll<HTMLElement>("[data-bbox-id]").forEach((el) => {
     el.addEventListener("click", () => {

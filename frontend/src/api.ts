@@ -317,14 +317,22 @@ export async function submitActiveLearningFeedback(
   cells: CellResult[]
 ): Promise<FeedbackBatchResponse> {
   const samples = cells
-    .filter((c) => c.crop_base64 && c.text.trim().length > 0 && c.trainable !== false && !c.is_ditto && !c.exclude_from_training)
+    .filter(
+      (c) =>
+        c.crop_base64 &&
+        c.text.trim().length > 0 &&
+        c.trainable !== false &&
+        !c.is_ditto &&
+        !c.is_manual &&
+        !c.exclude_from_training
+    )
     .map((c) => ({
       cell_id: c.cell_id,
       original_text: c.original_text ?? c.text,
       corrected_text: c.text.trim(),
       confidence: c.confidence,
       crop_base64: c.crop_base64 as string,
-      exclude_from_training: Boolean(c.exclude_from_training || c.is_ditto || c.trainable === false),
+      exclude_from_training: Boolean(c.exclude_from_training || c.is_ditto || c.is_manual || c.trainable === false),
     }));
 
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/feedback`, {
@@ -355,7 +363,15 @@ export async function syncFeedbackToCloud(
   cells: CellResult[]
 ): Promise<CloudFeedbackResponse> {
   const samples = cells
-    .filter((c) => c.crop_base64 && c.text.trim().length > 0 && c.trainable !== false && !c.is_ditto && !c.exclude_from_training)
+    .filter(
+      (c) =>
+        c.crop_base64 &&
+        c.text.trim().length > 0 &&
+        c.trainable !== false &&
+        !c.is_ditto &&
+        !c.is_manual &&
+        !c.exclude_from_training
+    )
     .map((c) => ({
       cell_id: c.cell_id,
       original_text: c.original_text ?? c.text,
@@ -382,7 +398,15 @@ export function flushKeepaliveFeedback(sourceFilename: string, cells: CellResult
   const token = getStoredSessionToken();
   if (!token) return;
   const samples = cells
-    .filter((c) => c.crop_base64 && c.text.trim().length > 0)
+    .filter(
+      (c) =>
+        c.crop_base64 &&
+        c.text.trim().length > 0 &&
+        c.trainable !== false &&
+        !c.is_ditto &&
+        !c.is_manual &&
+        !c.exclude_from_training
+    )
     .map((c) => ({
       cell_id: c.cell_id,
       original_text: c.original_text ?? c.text,

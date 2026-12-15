@@ -36,6 +36,7 @@ export interface CellResult {
   confirmed?: boolean;
   original_text: string | null;
   is_ditto?: boolean;
+  is_manual?: boolean;
   trainable?: boolean;
   exclude_from_training?: boolean;
 }

@@ -22,6 +22,7 @@ const TUTORIAL_STEPS: TutorialStep[] = [
     title: "1. 실험지 사진 올리기!",
     body: "여기에 종이 실험지 사진을 끌어다 놓거나 눌러서 올려주세요. 여러 장을 한 번에 올릴 수 있고, 돌아간 사진도 알아서 똑바로 세워줘요!",
     selectors: ["#dropzone", "#btn-add-more", "#btn-pick-file"],
+    ensureLayout: "left",
   },
   {
     id: "mode",
@@ -32,8 +33,8 @@ const TUTORIAL_STEPS: TutorialStep[] = [
   },
   {
     id: "edit",
-    title: "3. 노란 칸만 확인·수정!",
-    body: "AI가 헷갈린 숫자만 <strong>노란색</strong>으로 표시해요. 위 원본 사진을 보며 틀린 칸만 클릭해 고치세요! 숫자가 맞다면 <strong>✓ 맞음 확인 (Ctrl+Enter)</strong>만 누르면 돼요.",
+    title: "3. 노란 칸 확인·수정 & 빈 칸 추가!",
+    body: "AI가 헷갈린 숫자만 <strong>노란색</strong>으로 표시해요. 위 원본 사진을 보며 틀린 칸만 클릭해 고치세요! 인식 안 된 빈 칸은 <strong>+ 클릭</strong>으로 바로 만들고, 합쳐진 칸은 <strong>칸 나누기</strong>로 쪼갤 수 있어요.",
     badgeHtml: `
       <div class="tut-mini-flow">
         <span class="tut-chip tut-chip-warn">노란 칸 325.</span>
