@@ -45,26 +45,26 @@ const TUTORIAL_STEPS: TutorialStep[] = [
     selectors: ["#bottom-table-pane", "#dropzone", ".center-column"],
   },
   {
-    id: "save-after-edit",
-    title: "4. 꼭! 수정 후 저장하기",
-    body: "<strong>수정만 하고 그냥 닫지 마세요!</strong> 수정이 끝나면 왼쪽 <strong>엑셀 저장</strong> 또는 <strong>표 복사</strong>를 꼭 눌러주세요. 저장하는 순간 고친 숫자가 자동으로 학습에 반영돼요!",
-    badgeHtml: `
-      <div class="tut-mini-flow">
-        <span class="tut-chip tut-chip-edit">숫자 수정</span>
-        <span class="tut-arrow">→</span>
-        <span class="tut-chip tut-chip-save">엑셀 저장 · 복사</span>
-        <span class="tut-arrow">→</span>
-        <span class="tut-chip tut-chip-ai">자동 저장 완료!</span>
-      </div>
-    `,
+    id: "export-excel",
+    title: "4. 수정 후 엑셀 저장 · 표 복사",
+    body: "수정이 끝나면 왼쪽 <strong>엑셀(.xlsx) 다운로드</strong>나 <strong>표 복사</strong>로 결과를 가져가세요. 여러 장을 올리면 장수만큼 시트가 나뉜 엑셀 파일로 한 번에 저장돼요!",
     selectors: ["#btn-export-single", "#btn-export-batch", "#btn-copy-tsv", "#left-sidebar"],
     ensureLayout: "left",
   },
   {
-    id: "nightly-ai",
-    title: "5. 새벽 3시, 스스로 똑똑해지는 AI",
-    body: "고친 기록이 1건이라도 쌓인 날엔 <strong>매일 새벽 3시</strong>에 AI가 자동으로 재학습해서 다음 날 더 정확해져요. 수정이 없는 날엔 알아서 쉬어서 비용은 0원이에요!",
-    selectors: ["#btn-save-learning", "#left-sidebar"],
+    id: "save-learning",
+    title: "5. 수정 후 학습 저장 → 새벽 3시 AI 성장!",
+    body: "엑셀을 안 받아도 학습돼요! 숫자를 고치면 <strong>10초 뒤 자동 저장</strong>되며, 바로 끝내려면 아래 파란색 <strong>지금 저장</strong> 버튼을 눌러주세요. 1건이라도 쌓인 날엔 <strong>매일 새벽 3시</strong>에 AI가 스스로 재학습해요!",
+    badgeHtml: `
+      <div class="tut-mini-flow">
+        <span class="tut-chip tut-chip-edit">수정 · ✓ 맞음</span>
+        <span class="tut-arrow">→</span>
+        <span class="tut-chip tut-chip-ai">지금 저장 (또는 10초 자동)</span>
+        <span class="tut-arrow">→</span>
+        <span class="tut-chip tut-chip-ok">새벽 3시 AI 반영</span>
+      </div>
+    `,
+    selectors: ["#btn-save-learning", ".al-cloud-card", "#left-sidebar"],
     ensureLayout: "left",
   },
   {
@@ -316,6 +316,7 @@ class OnboardingTutorial {
     const vh = window.innerHeight;
 
     if (target) {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
       const r = target.getBoundingClientRect();
       const pad = 7;
       const left = Math.max(4, r.left - pad);
