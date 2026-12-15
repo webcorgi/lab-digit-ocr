@@ -1702,6 +1702,7 @@ function render(): void {
               </svg>
             </div>
             <h1 class="brand-title">실험지 표 → 엑셀</h1>
+            <span class="brand-credit">made by 김규일</span>
           </div>
 
           <div class="header-right">

@@ -115,6 +115,15 @@ body.is-resizing-v * {
   white-space: nowrap;
 }
 
+.brand-credit {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
 .header-right {
   display: flex;
   align-items: center;
