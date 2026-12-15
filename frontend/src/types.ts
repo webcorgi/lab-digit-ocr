@@ -33,6 +33,7 @@ export interface CellResult {
   review_reason: string | null;
   crop_base64: string | null;
   edited: boolean;
+  confirmed?: boolean;
   original_text: string | null;
 }
 

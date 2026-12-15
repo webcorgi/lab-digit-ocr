@@ -19,7 +19,7 @@
     "allowed_chars": "0123456789.,-",
     "charset": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
     "eos_idx": 0,
-    "max_length": 10,
+    "max_length": 8,
     "input_name": "image",
     "output_name": "logits",
     "input_size": [
@@ -29,7 +29,7 @@
     "input_channels": 3,
     "quantized_int8": false,
     "confidence_threshold": 0.95,
-    "updated_at": "2026-12-14T18:21:06.992243+00:00"
+    "updated_at": "2026-12-15T00:49:00.511237+00:00"
   },
   "doc_ori": {
     "filename": "doc_ori.onnx",

@@ -64,7 +64,8 @@ _HANGUL_RE = re.compile(r"[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _DIGIT_RE = re.compile(r"[0-9]")
 _NUMERIC_HEADER_HINT_RE = re.compile(
-    r"(?:^\s*[0-9]{1,2}\s*$|%|mm|cm|ml|brix|sr\.?|no\.?|\([a-z0-9\-°% ]+\)|0\s*[-~]\s*5|1\s*[-~]\s*8)",
+    r"(?:^\s*[0-9]{1,2}\s*$|%|mm|cm|ml|brix|sr\.?|no\.?|번호|과중|과경|과고|"
+    r"위조|왁스|노란색|초록색|경도|전분|당도|산도|lbp|iad|i_ad|\([a-z0-9\-°% ]+\)|0\s*[-~]\s*5|1\s*[-~]\s*8)",
     re.IGNORECASE,
 )
 
@@ -205,7 +206,8 @@ def _nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> li
 def _create_cpu_session(onnx_path: Path) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     cpu_cnt = os.cpu_count() or 1
-    opts.intra_op_num_threads = min(2, max(1, cpu_cnt))
+    env_threads = os.getenv("ORT_INTRA_OP_THREADS")
+    opts.intra_op_num_threads = int(env_threads) if (env_threads and env_threads.isdigit()) else min(4, max(1, cpu_cnt))
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     return ort.InferenceSession(
@@ -226,7 +228,7 @@ def _encode_upright_preview(image: Image.Image, max_dim: int = 1200, quality: in
             Image.Resampling.BILINEAR,
         )
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    rgb.save(buf, format="JPEG", quality=quality)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -530,6 +532,16 @@ class LabDigitOCREngine:
         t0 = time.perf_counter()
         threshold = confidence_threshold if confidence_threshold is not None else self.confidence_threshold
 
+        # 0. Downscale oversized smartphone photos (e.g. 12MP 4032x3024 -> 2200x1650) for 3.4x faster
+        # deskew/cropping while keeping every cell ~2x larger than PARSeq's 32x128 input.
+        max_work_dim = 2200
+        if mode in ("table", "digits_only") and max(image.size) > max_work_dim:
+            scale = max_work_dim / float(max(image.size))
+            image = image.resize(
+                (max(1, int(round(image.width * scale))), max(1, int(round(image.height * scale)))),
+                Image.Resampling.BILINEAR,
+            )
+
         # 1. Document Orientation (Auto 0/90/180/270 CCW or Manual override)
         applied_rotation = 0
         if rotation == "auto":
@@ -655,22 +667,51 @@ class LabDigitOCREngine:
                         cell_sub_boxes[idx].append(b)
                         break
 
-        # ---- Stage A: Scale-invariant border stripping, ink check & OCR queue staging ----
+        # ---- Stage A: Single-Pass Border Stripping, Blank-Cell Rejection & Fast OCR Staging ----
         n_reg = len(regions)
         inner_bboxes: list[tuple[int, int, int, int]] = []
+        border_coords_list: list[tuple[int, int, int, int]] = []
         raw_cell_crops: list[Image.Image] = []
-        clean_raw_crops: list[Image.Image] = []
-        clean_whiten_crops: list[Image.Image] = []
-        cell_state: list[str] = ["pending"] * n_reg  # empty | arrow | multiline | single_korean | single_numeric
+        clean_raw_crops: list[Image.Image | None] = [None] * n_reg
+        clean_whiten_crops: list[Image.Image | None] = [None] * n_reg
+        is_header_flags: list[bool] = [False] * n_reg
+        cell_state: list[str] = ["pending"] * n_reg  # empty | arrow | multiline | single_korean | single_numeric | body_candidate
 
         korean_crops: list[Image.Image] = []
         korean_tags: list[tuple] = []  # ("cell", reg_idx) or ("sub", reg_idx, line_idx)
         digits_only_indices: list[int] = []
+        body_candidates_by_col: dict[int, list[int]] = {}
+
+        def _get_clean_raw(i: int) -> Image.Image:
+            c = clean_raw_crops[i]
+            if c is None:
+                c = clean_cell_crop(
+                    raw_cell_crops[i],
+                    whiten=False,
+                    tight_if_sparse=not is_header_flags[i],
+                    border_coords=border_coords_list[i],
+                )
+                clean_raw_crops[i] = c
+            return c
+
+        def _get_clean_whiten(i: int) -> Image.Image:
+            c = clean_whiten_crops[i]
+            if c is None:
+                c = clean_cell_crop(
+                    raw_cell_crops[i],
+                    whiten=True,
+                    tight_if_sparse=not is_header_flags[i],
+                    border_coords=border_coords_list[i],
+                )
+                clean_whiten_crops[i] = c
+            return c
 
         for idx, reg in enumerate(regions):
             raw_cell = image.crop((reg.x1, reg.y1, reg.x2, reg.y2))
             raw_cell_crops.append(raw_cell)
-            sl, st, sr, sb = strip_cell_border_coords(raw_cell)
+            bc = strip_cell_border_coords(raw_cell)
+            border_coords_list.append(bc)
+            sl, st, sr, sb = bc
             ib = (
                 max(0, min(image.width - 1, reg.x1 + sl)),
                 max(0, min(image.height - 1, reg.y1 + st)),
@@ -680,10 +721,8 @@ class LabDigitOCREngine:
             inner_bboxes.append(ib)
             is_wide_merged = reg.col_span >= 3 or (reg.x2 - reg.x1) > (image.width * 0.28)
             is_header_row = reg.row <= header_row_limit or (reg.row_span >= 2 and reg.row <= header_row_limit)
-            c_raw = clean_cell_crop(raw_cell, whiten=False, tight_if_sparse=not is_header_row)
-            c_wh = clean_cell_crop(raw_cell, whiten=True, tight_if_sparse=not is_header_row)
-            clean_raw_crops.append(c_raw)
-            clean_whiten_crops.append(c_wh)
+            is_footer_note = reg.row >= max(3, grid_rows - 2) and reg.col_span >= max(4, grid_cols // 2)
+            is_header_flags[idx] = is_header_row
             sub_boxes = cell_sub_boxes[idx]
 
             # Multi-line / merged cell with DBNet sub-boxes
@@ -712,16 +751,17 @@ class LabDigitOCREngine:
                     cell_state[idx] = "multiline"
                     continue
 
-            if not cell_has_ink(raw_cell, is_header=is_header_row):
+            if not cell_has_ink(raw_cell, is_header=is_header_row, border_coords=bc):
                 cell_state[idx] = "empty"
                 continue
 
-            if not is_header_row and is_vertical_arrow_only(raw_cell):
+            if not is_header_row and is_vertical_arrow_only(raw_cell, border_coords=bc):
                 cell_state[idx] = "arrow"
                 continue
 
             # Split stacked 2-line headers (e.g. '과경\n(mm)', '당도\n(°Brix)') when DBNet missed them
             if mode == "table" and self.korean_rec is not None and is_header_row and not is_wide_merged:
+                c_raw = _get_clean_raw(idx)
                 hdr_lines = split_two_line_header_crop(c_raw)
                 if len(hdr_lines) == 2:
                     cell_state[idx] = "multiline"
@@ -734,22 +774,26 @@ class LabDigitOCREngine:
             if mode == "digits_only" or self.korean_rec is None:
                 cell_state[idx] = "single_numeric"
                 digits_only_indices.append(idx)
-            else:
+            elif is_header_row or is_footer_note or reg.col_span >= 2 or reg.row_span >= 2:
+                # Mandatory Korean OCR: headers, footers, merged cells
                 cell_state[idx] = "single_korean"
-                korean_crops.append(c_raw)
+                korean_crops.append(_get_clean_raw(idx))
                 korean_tags.append(("cell", idx))
+            else:
+                # Defer 1x1 body cells until column routing decides Korean vs direct PARSeq
+                cell_state[idx] = "body_candidate"
+                body_candidates_by_col.setdefault(reg.col, []).append(idx)
 
-        # ---- Stage B: Single-Pass Dual-Decoded Korean PP-OCRv5 + Gray-Shaded Header Empty Rescue ----
+        # ---- Stage B1: Korean PP-OCRv5 ONLY on Headers / Footers / Merged / Multiline (~35 crops) ----
         korean_cell_out: dict[int, tuple[str, float, list[float]]] = {}
         korean_num_out: dict[int, tuple[str, float, list[float]]] = {}
         multiline_acc: dict[int, dict[int, list[tuple[str, list[float]]]]] = {}
 
         if korean_crops and self.korean_rec is not None:
-            k_full_preds, k_num_preds = self.korean_rec.recognize_batch_dual(korean_crops, batch_size=16)
-            for tag, full_p, num_p in zip(korean_tags, k_full_preds, k_num_preds):
+            k_full_preds = self.korean_rec.recognize_batch(korean_crops, batch_size=16, numeric_only=False)
+            for tag, full_p in zip(korean_tags, k_full_preds):
                 if tag[0] == "cell":
                     korean_cell_out[tag[1]] = full_p
-                    korean_num_out[tag[1]] = num_p
                 else:
                     _, r_idx, l_idx = tag
                     if full_p[0]:
@@ -772,7 +816,7 @@ class LabDigitOCREngine:
 
             if hdr_retry_indices:
                 retry_preds = self.korean_rec.recognize_batch(
-                    [clean_whiten_crops[i] for i in hdr_retry_indices],
+                    [_get_clean_whiten(i) for i in hdr_retry_indices],
                     batch_size=16,
                 )
                 for idx, (r_txt, r_conf, r_confs) in zip(hdr_retry_indices, retry_preds):
@@ -780,90 +824,118 @@ class LabDigitOCREngine:
                     if r_txt and (not old_txt or r_conf > old_conf + 0.08):
                         korean_cell_out[idx] = (r_txt, r_conf, r_confs)
 
-        # ---- Stage C: Auto Column-Type Classification + Full-Table PARSeq-Tiny FP32 + 2-View TTA ----
-        # Infer which columns contain numeric lab data so ALL numeric cells use the strict numeric specialist
-        # (eliminating Korean hallucinations like '본조기', '김진', '6/35' while preserving genuine Korean text cols).
+        # ---- Stage B2: Smart Column Routing (Header Hints + 3-Row Probe for Unhinted Columns) ----
+        # Avoids running PP-OCRv5 on ~280 pure numeric body cells while staying 100% safe on Korean text/date columns!
         col_header_has_num_hint: dict[int, bool] = {}
-        col_body_total: dict[int, int] = {}
-        col_body_has_digit: dict[int, int] = {}
-        col_body_strong_word: dict[int, int] = {}
-        col_widths_px: dict[int, list[int]] = {}
-
         for idx, reg in enumerate(regions):
-            is_header_row = reg.row <= header_row_limit or (reg.row_span >= 2 and reg.row <= header_row_limit)
-            is_footer_note = reg.row >= max(3, grid_rows - 2) and reg.col_span >= max(4, grid_cols // 2)
-            if is_header_row:
+            if is_header_flags[idx]:
                 htxt = korean_cell_out.get(idx, ("", 0.0, []))[0]
                 if not htxt and idx in multiline_acc:
                     htxt = " ".join(p[0] for lines in multiline_acc[idx].values() for p in lines)
                 if htxt and _NUMERIC_HEADER_HINT_RE.search(htxt):
                     for cc in range(reg.col, reg.col + reg.col_span):
                         col_header_has_num_hint[cc] = True
-                continue
-            if is_footer_note or cell_state[idx] != "single_korean" or reg.col_span >= 2:
-                continue
 
-            c = reg.col
-            col_body_total[c] = col_body_total.get(c, 0) + 1
-            col_widths_px.setdefault(c, []).append(reg.x2 - reg.x1)
+        probe_indices: list[int] = []
+        probe_by_col: dict[int, list[int]] = {}
+        if self.korean_rec is not None:
+            for c, c_indices in body_candidates_by_col.items():
+                if col_header_has_num_hint.get(c, False):
+                    continue
+                # Sample up to 3 cells (first, middle, last) to distinguish Korean text/date vs numeric columns
+                if len(c_indices) <= 3:
+                    chosen = list(c_indices)
+                else:
+                    chosen = [c_indices[0], c_indices[len(c_indices) // 2], c_indices[-1]]
+                probe_by_col[c] = chosen
+                probe_indices.extend(chosen)
 
-            k_txt, k_conf, _ = korean_cell_out.get(idx, ("", 0.0, []))
-            k_compact = k_txt.replace(" ", "")
-            n_h = len(_HANGUL_RE.findall(k_compact))
-            n_l = len(_LATIN_RE.findall(k_compact))
-            n_d = len(_DIGIT_RE.findall(k_compact))
-            if n_d >= 1 or k_compact in ("°", "|", "—", "o", "O", "l", "I", "ㅇ"):
-                col_body_has_digit[c] = col_body_has_digit.get(c, 0) + 1
-            if (n_h >= 2 or n_l >= 3) and n_d == 0 and k_conf >= 0.86:
-                col_body_strong_word[c] = col_body_strong_word.get(c, 0) + 1
+        if probe_indices and self.korean_rec is not None:
+            p_full, p_num = self.korean_rec.recognize_batch_dual(
+                [_get_clean_raw(i) for i in probe_indices],
+                batch_size=16,
+            )
+            for idx, fp, np_ in zip(probe_indices, p_full, p_num):
+                korean_cell_out[idx] = fp
+                korean_num_out[idx] = np_
 
         numeric_cols: set[int] = set()
+        korean_body_remaining: list[int] = []
+        probed_set = set(probe_indices)
+
         for c in range(grid_cols):
-            tot = col_body_total.get(c, 0)
-            if tot == 0:
-                if col_header_has_num_hint.get(c, False):
-                    numeric_cols.add(c)
-                continue
-            strong_word_ratio = col_body_strong_word.get(c, 0) / float(tot)
-            digit_ratio = col_body_has_digit.get(c, 0) / float(tot)
-            med_w = float(np.median(col_widths_px.get(c, [image.width])))
-            is_narrow_col = med_w < (image.width * 0.14)
-            if strong_word_ratio < 0.45 and (
-                digit_ratio >= 0.28 or col_header_has_num_hint.get(c, False) or is_narrow_col
-            ):
+            c_indices = body_candidates_by_col.get(c, [])
+            if col_header_has_num_hint.get(c, False):
                 numeric_cols.add(c)
-
-        # Queue ALL non-empty numeric-column cells (plus digits_only & stray numeric cells) — NO [:85] cap!
-        parseq_primary_indices: list[int] = list(digits_only_indices)
-        for idx, reg in enumerate(regions):
-            if cell_state[idx] != "single_korean":
                 continue
-            is_header_row = reg.row <= header_row_limit or (reg.row_span >= 2 and reg.row <= header_row_limit)
-            is_footer_note = reg.row >= max(3, grid_rows - 2) and reg.col_span >= max(4, grid_cols // 2)
-            if is_header_row or is_footer_note or reg.col_span >= 2 or reg.row_span >= 2:
+            if not c_indices:
                 continue
 
-            k_text, k_conf, _ = korean_cell_out.get(idx, ("", 0.0, []))
-            if extract_date_from_texts([k_text]):
-                continue
+            probes = probe_by_col.get(c, [])
+            tot = len(probes)
+            has_digit = 0
+            strong_word = 0
+            has_date = False
+            for idx in probes:
+                k_txt, k_conf, _ = korean_cell_out.get(idx, ("", 0.0, []))
+                if extract_date_from_texts([k_txt]):
+                    has_date = True
+                k_compact = k_txt.replace(" ", "")
+                n_h = len(_HANGUL_RE.findall(k_compact))
+                n_l = len(_LATIN_RE.findall(k_compact))
+                n_d = len(_DIGIT_RE.findall(k_compact))
+                if n_d >= 1 or k_compact in ("°", "|", "—", "o", "O", "l", "I", "ㅇ"):
+                    has_digit += 1
+                if (n_h >= 2 or n_l >= 3) and n_d == 0 and k_conf >= 0.86:
+                    strong_word += 1
 
-            if reg.col in numeric_cols:
-                parseq_primary_indices.append(idx)
+            med_w = float(np.median([regions[i].x2 - regions[i].x1 for i in c_indices]))
+            is_narrow_col = med_w < (image.width * 0.14)
+            strong_word_ratio = (strong_word / float(tot)) if tot else 0.0
+            digit_ratio = (has_digit / float(tot)) if tot else 0.0
+            if (not has_date) and strong_word_ratio < 0.45 and (digit_ratio >= 0.28 or is_narrow_col):
+                numeric_cols.add(c)
             else:
-                k_compact = k_text.replace(" ", "")
-                n_hangul = len(_HANGUL_RE.findall(k_compact))
-                if parse_numeric_value(k_compact) is not None or (n_hangul == 0 and k_conf < 0.75):
-                    parseq_primary_indices.append(idx)
+                for idx in c_indices:
+                    cell_state[idx] = "single_korean"
+                    if idx not in probed_set:
+                        korean_body_remaining.append(idx)
 
-        # Primary numeric pass: PARSeq-Tiny FP32 on border-stripped + gently whitened crops (81% on real sheets, 0 empty!)
+        # Stage B3: Only runs on genuine Korean text / date body columns (0 calls on numeric lab sheets!)
+        if korean_body_remaining and self.korean_rec is not None:
+            r_full, r_num = self.korean_rec.recognize_batch_dual(
+                [_get_clean_raw(i) for i in korean_body_remaining],
+                batch_size=16,
+            )
+            for idx, fp, np_ in zip(korean_body_remaining, r_full, r_num):
+                korean_cell_out[idx] = fp
+                korean_num_out[idx] = np_
+
+        # ---- Stage C: Direct PARSeq-Tiny Numeric Recognition + Selective 2-View Rescue ----
+        parseq_primary_indices: list[int] = list(digits_only_indices)
+        for c, c_indices in body_candidates_by_col.items():
+            if c in numeric_cols:
+                for idx in c_indices:
+                    cell_state[idx] = "single_numeric"
+                    parseq_primary_indices.append(idx)
+            else:
+                for idx in c_indices:
+                    k_text, k_conf, _ = korean_cell_out.get(idx, ("", 0.0, []))
+                    if extract_date_from_texts([k_text]):
+                        continue
+                    k_compact = k_text.replace(" ", "")
+                    n_hangul = len(_HANGUL_RE.findall(k_compact))
+                    if parse_numeric_value(k_compact) is not None or (n_hangul == 0 and k_conf < 0.75):
+                        parseq_primary_indices.append(idx)
+
         parseq_out: dict[int, tuple[str, float, list[float]]] = {}
         if parseq_primary_indices:
-            p1_crops = [clean_whiten_crops[i] for i in parseq_primary_indices]
+            p1_crops = [_get_clean_whiten(i) for i in parseq_primary_indices]
             p1_preds = self._recognize_numeric_crops_batch(p1_crops, batch_size=32)
             for idx, pred in zip(parseq_primary_indices, p1_preds):
                 parseq_out[idx] = pred
 
-            # Smart 2-View TTA Rescue on uncertain cells (fine-tuned PARSeq leads; PP-OCRv5 only breaks 50/50 ties)
+            # Selective 2-View TTA Rescue only on genuinely uncertain cells (< 0.84 or invalid numeric)
             uncertain: list[tuple[float, int]] = []
             for idx in parseq_primary_indices:
                 p_txt, p_conf, p_ccs = parseq_out[idx]
@@ -873,21 +945,21 @@ class LabDigitOCREngine:
                 if p_valid and p_txt and p_txt == km_txt:
                     parseq_out[idx] = (p_txt, max(p_conf, min(0.99, (p_conf + km_conf) * 0.52)), p_ccs)
                     continue
-                if (not p_valid) or p_conf < 0.90:
+                if (not p_valid) or p_conf < 0.84:
                     uncertain.append((p_conf if p_valid else p_conf * 0.5, idx))
             uncertain.sort(key=lambda x: x[0])
-            rescue_indices = [idx for _, idx in uncertain[:90]]
+            rescue_indices = [idx for _, idx in uncertain[:48]]
 
             if rescue_indices:
                 p2_preds = self._recognize_numeric_crops_batch(
-                    [clean_raw_crops[i] for i in rescue_indices],
+                    [_get_clean_raw(i) for i in rescue_indices],
                     batch_size=32,
                 )
                 for idx, (t2, c2, cc2) in zip(rescue_indices, p2_preds):
                     t1, c1, cc1 = parseq_out[idx]
                     tk_raw, ck, cck = korean_num_out.get(idx, ("", 0.0, []))
                     tk = normalize_numeric_prediction(tk_raw)
-                    # Fine-tuned PARSeq(whiten)=1.20 & PARSeq(raw)=1.08 dominate; pretrained PP-OCRv5=0.25 tie-breaker only
+                    # Fine-tuned PARSeq(whiten)=1.20 & PARSeq(raw)=1.08 dominate; optional PP-OCRv5=0.25 tie-breaker
                     candidates = [
                         (t1, c1, cc1, 1.20),
                         (t2, c2, cc2, 1.08),

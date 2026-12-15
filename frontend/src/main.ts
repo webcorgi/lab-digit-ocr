@@ -204,6 +204,10 @@ function isStrictNumericMode(): boolean {
   return state.mode === "digits_only" || state.mode === "single_sequence";
 }
 
+function isCellPendingReview(c: CellResult): boolean {
+  return Boolean(c.needs_review && !c.edited && !c.confirmed);
+}
+
 function esc(str: string): string {
   return str
     .replace(/&/g, "&amp;")
@@ -425,7 +429,9 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
 async function processQueue(): Promise<void> {
   if (state.queueRunning) return;
   state.queueRunning = true;
-  try {
+  const CONCURRENCY = 2;
+
+  const runWorker = async (): Promise<void> => {
     while (true) {
       const next = state.items.find((x) => x.status === "queued");
       if (!next) break;
@@ -448,12 +454,13 @@ async function processQueue(): Promise<void> {
           row_span: c.row_span ?? 1,
           col_span: c.col_span ?? 1,
           cell_type: c.cell_type ?? "text",
+          confirmed: false,
         }));
         next.metadataLines = [...(res.metadata_lines ?? [])];
         if (res.sheet_title_suggestion) {
           next.sheetTitle = res.sheet_title_suggestion;
         }
-        const firstWarn = next.cells.find((c) => c.needs_review);
+        const firstWarn = next.cells.find((c) => isCellPendingReview(c));
         const firstNonEmpty = next.cells.find((c) => c.cell_type !== "empty");
         next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
         next.status = "done";
@@ -464,6 +471,10 @@ async function processQueue(): Promise<void> {
       }
       render();
     }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker()));
   } finally {
     state.queueRunning = false;
     render();
@@ -548,6 +559,11 @@ function selectCell(cellId: string, focusInput = false, scrollImage = true): voi
     td.classList.toggle("is-selected", td.dataset.cellTd === cellId);
   });
   updateFocusStrip();
+  const confirmSelBtn = document.getElementById("btn-confirm-active-cell") as HTMLButtonElement | null;
+  if (confirmSelBtn) {
+    const sel = active.cells.find((c) => c.cell_id === cellId);
+    confirmSelBtn.disabled = !(sel && isCellPendingReview(sel));
+  }
   if (scrollImage) {
     scrollSelectedBboxIntoView(cellId);
   }
@@ -566,11 +582,65 @@ function selectCell(cellId: string, focusInput = false, scrollImage = true): voi
 function jumpToNextReviewCell(): void {
   const active = getActiveItem();
   if (!active) return;
-  const reviewCells = active.cells.filter((c) => c.needs_review && !c.edited);
+  const reviewCells = active.cells.filter((c) => isCellPendingReview(c));
   if (reviewCells.length === 0) return;
   const curIdx = reviewCells.findIndex((c) => c.cell_id === active.selectedCellId);
   const next = reviewCells[(curIdx + 1) % reviewCells.length];
   selectCell(next.cell_id, true, true);
+}
+
+function confirmCell(cellId: string, jumpNext = true): void {
+  const active = getActiveItem();
+  if (!active) return;
+  const cell = active.cells.find((c) => c.cell_id === cellId);
+  if (!cell || cell.edited) return;
+  const remainingBefore = active.cells.filter((c) => isCellPendingReview(c));
+  const curIdx = remainingBefore.findIndex((c) => c.cell_id === cellId);
+  cell.confirmed = true;
+  syncCellVisual(cell);
+  if (jumpNext) {
+    const remainingAfter = active.cells.filter((c) => isCellPendingReview(c));
+    if (remainingAfter.length > 0) {
+      const next = remainingAfter[curIdx >= 0 ? curIdx % remainingAfter.length : 0];
+      selectCell(next.cell_id, true, true);
+    } else if (remainingBefore.length > 0) {
+      setToast("ok", "모든 '확인 필요' 셀 검수를 완료했습니다.");
+    }
+  }
+}
+
+function unconfirmCell(cellId: string): void {
+  const active = getActiveItem();
+  if (!active) return;
+  const cell = active.cells.find((c) => c.cell_id === cellId);
+  if (!cell) return;
+  cell.confirmed = false;
+  syncCellVisual(cell);
+}
+
+function clearCellValue(cellId: string): void {
+  const active = getActiveItem();
+  if (!active) return;
+  const cell = active.cells.find((c) => c.cell_id === cellId);
+  if (!cell) return;
+  const orig = cell.original_text ?? "";
+  cell.text = "";
+  cell.edited = orig !== "";
+  cell.confirmed = false;
+  const inp = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+    `[data-edit-cell="${CSS.escape(cellId)}"]`
+  );
+  if (inp) inp.value = "";
+  syncCellVisual(cell);
+}
+
+function confirmAllRemainingReviewCells(): void {
+  const active = getActiveItem();
+  if (!active) return;
+  const pending = active.cells.filter((c) => isCellPendingReview(c));
+  if (pending.length === 0) return;
+  for (const c of pending) c.confirmed = true;
+  setToast("ok", `남은 ${pending.length}건의 셀을 모두 '맞음'으로 확인했습니다.`);
 }
 
 function updateFocusStrip(): void {
@@ -582,6 +652,8 @@ function updateFocusStrip(): void {
     strip.innerHTML = `<div class="empty-hint">표의 셀이나 이미지 칸을 클릭하세요.</div>`;
     return;
   }
+  const pending = isCellPendingReview(sel);
+  const confirmed = Boolean(sel.confirmed && !sel.edited);
   const typeLabel: Record<string, string> = {
     header: "헤더",
     metadata: "표 정보",
@@ -592,18 +664,51 @@ function updateFocusStrip(): void {
   };
   const statusText = sel.edited
     ? "수정됨"
-    : sel.cell_type === "empty"
-      ? "빈 칸"
-      : sel.needs_review
-        ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
-        : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
+    : confirmed
+      ? `✓ 맞음 확인됨 · ${(sel.confidence * 100).toFixed(1)}%`
+      : sel.cell_type === "empty"
+        ? "빈 칸"
+        : pending
+          ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
+          : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
+  const statusCls = pending
+    ? "is-warn-txt"
+    : sel.edited
+      ? "is-edit-txt"
+      : confirmed
+        ? "is-ok-txt"
+        : "";
   const spanLabel =
     sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span})` : "";
+
+  let actionsHtml = "";
+  if (pending) {
+    actionsHtml = `
+      <div class="focus-actions">
+        <button type="button" class="btn btn-success btn-xs flex-1" id="btn-confirm-cell" title="현재 숫자가 맞으면 클릭 (Ctrl+Enter)">✓ 맞음 확인</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-cell" title="빈칸인데 잘못 읽혔을 때 비우기">빈칸 비우기</button>
+      </div>
+      <div class="focus-shortcut-hint mono">단축키: Ctrl+Enter 맞음 확인</div>
+    `;
+  } else if (confirmed) {
+    actionsHtml = `
+      <div class="focus-actions">
+        <span class="confirmed-pill flex-1">✓ 맞음으로 확인됨</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-unconfirm-cell" title="확인 표시 되돌리기">↺ 취소</button>
+      </div>
+    `;
+  } else if (sel.text.trim() !== "") {
+    actionsHtml = `
+      <div class="focus-actions">
+        <button type="button" class="btn btn-ghost btn-xs w-full" id="btn-clear-cell" title="이 칸 값을 빈칸으로 비우기">빈칸으로 비우기</button>
+      </div>
+    `;
+  }
 
   strip.innerHTML = `
     <div class="focus-head">
       <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열${spanLabel}</span>
-      <span class="focus-conf ${sel.needs_review && !sel.edited ? "is-warn-txt" : sel.edited ? "is-edit-txt" : ""}">${statusText}</span>
+      <span class="focus-conf ${statusCls}">${statusText}</span>
     </div>
     ${sel.crop_base64 ? `<div class="crop-box"><img src="${sel.crop_base64}" alt="선택 셀 원본" class="crop-thumb" /></div>` : ""}
     <div class="focus-val-row">
@@ -611,7 +716,12 @@ function updateFocusStrip(): void {
       <span class="focus-val mono">${esc(sel.text || "(빈 칸)")}</span>
       ${sel.edited && sel.original_text ? `<span class="focus-orig mono">원본 ${esc(sel.original_text)}</span>` : ""}
     </div>
+    ${actionsHtml}
   `;
+
+  document.getElementById("btn-confirm-cell")?.addEventListener("click", () => confirmCell(sel.cell_id, true));
+  document.getElementById("btn-unconfirm-cell")?.addEventListener("click", () => unconfirmCell(sel.cell_id));
+  document.getElementById("btn-clear-cell")?.addEventListener("click", () => clearCellValue(sel.cell_id));
 }
 
 function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
@@ -624,11 +734,22 @@ function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
   return out;
 }
 
+function getAllFeedbackEntries(): Array<{ item: BatchItem; cell: CellResult }> {
+  const out: Array<{ item: BatchItem; cell: CellResult }> = [];
+  for (const item of state.items) {
+    for (const cell of item.cells) {
+      if (cell.edited || (cell.confirmed && cell.needs_review)) out.push({ item, cell });
+    }
+  }
+  return out;
+}
+
 function updateSummaryChips(): void {
   const active = getActiveItem();
-  const lowN = active ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const lowN = active ? active.cells.filter((c) => isCellPendingReview(c)).length : 0;
   const edN = active ? active.cells.filter((c) => c.edited).length : 0;
-  const totalEdN = getAllEditedEntries().length;
+  const totalFbN = getAllFeedbackEntries().length;
+  const sel = active?.cells.find((c) => c.cell_id === active.selectedCellId) ?? null;
 
   document.querySelectorAll<HTMLElement>("[data-stat-low]").forEach((el) => {
     el.textContent = String(lowN);
@@ -637,14 +758,22 @@ function updateSummaryChips(): void {
     el.textContent = String(edN);
   });
   const jumpBtn = document.getElementById("btn-jump-review") as HTMLButtonElement | null;
+  const confirmSelBtn = document.getElementById("btn-confirm-active-cell") as HTMLButtonElement | null;
+  const confirmAllBtn = document.getElementById("btn-confirm-all-review") as HTMLButtonElement | null;
   const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
   if (jumpBtn) {
     jumpBtn.disabled = lowN === 0;
     jumpBtn.textContent = lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨";
   }
+  if (confirmSelBtn) {
+    confirmSelBtn.disabled = !(sel && isCellPendingReview(sel));
+  }
+  if (confirmAllBtn) {
+    confirmAllBtn.disabled = lowN === 0;
+  }
   if (saveBtn) {
-    saveBtn.disabled = totalEdN === 0 || state.savingAl;
-    saveBtn.textContent = state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`;
+    saveBtn.disabled = totalFbN === 0 || state.savingAl;
+    saveBtn.textContent = state.savingAl ? "저장 중..." : `검수 ${totalFbN}건 학습 저장`;
   }
   if (active) {
     const qBadge = document.querySelector<HTMLElement>(`[data-qbadge="${CSS.escape(active.id)}"]`);
@@ -659,13 +788,16 @@ function syncCellVisual(cell: CellResult): void {
   const td = document.querySelector<HTMLElement>(`[data-cell-td="${CSS.escape(cell.cell_id)}"]`);
   const bbox = document.querySelector<HTMLElement>(`[data-bbox-id="${CSS.escape(cell.cell_id)}"]`);
   const invalid = isStrictNumericMode() && !ALLOWED_REGEX.test(cell.text);
-  const warn = cell.needs_review && !cell.edited;
+  const warn = isCellPendingReview(cell);
+  const confirmed = Boolean(cell.confirmed && !cell.edited);
 
   if (td) {
     td.classList.toggle("is-warn", warn);
     td.classList.toggle("is-edited", cell.edited);
+    td.classList.toggle("is-confirmed", confirmed);
     td.classList.toggle("is-invalid", invalid);
-    td.title = `${cell.row + 1}행 ${cell.col + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${cell.edited ? " (수정됨)" : ""}`;
+    const suffix = cell.edited ? " (수정됨)" : confirmed ? " (맞음 확인)" : "";
+    td.title = `${cell.row + 1}행 ${cell.col + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${suffix}`;
     const dot = td.querySelector<HTMLElement>(".cell-flag");
     if (dot) {
       if (invalid) {
@@ -674,6 +806,9 @@ function syncCellVisual(cell: CellResult): void {
       } else if (cell.edited) {
         dot.className = "cell-flag flag-edit";
         dot.textContent = "";
+      } else if (confirmed) {
+        dot.className = "cell-flag flag-ok";
+        dot.textContent = "✓";
       } else if (warn) {
         dot.className = "cell-flag flag-warn";
         dot.textContent = `${Math.round(cell.confidence * 100)}`;
@@ -686,6 +821,7 @@ function syncCellVisual(cell: CellResult): void {
   if (bbox) {
     bbox.classList.toggle("box-warn", warn);
     bbox.classList.toggle("box-edited", cell.edited);
+    bbox.classList.toggle("box-confirmed", confirmed);
     bbox.title = `${cell.row + 1}행 ${cell.col + 1}열: ${cell.text}`;
   }
   updateSummaryChips();
@@ -780,7 +916,7 @@ async function handleDownloadBatchExcel(): Promise<void> {
 }
 
 async function handleSaveCorrections(): Promise<void> {
-  const allEdits = getAllEditedEntries().filter(
+  const allEdits = getAllFeedbackEntries().filter(
     ({ cell }) => Boolean(cell.crop_base64) && cell.text.trim().length > 0
   );
   if (!allEdits.length || state.savingAl) return;
@@ -833,7 +969,7 @@ async function handleSaveCorrections(): Promise<void> {
   state.savingAl = false;
   state.toast = {
     type: "ok",
-    text: `수정 오답 ${allEdits.length}건을 저장했습니다 (누적 ${state.learningBank.length} / 100건).`,
+    text: `검수 데이터 ${allEdits.length}건을 학습용으로 저장했습니다 (누적 ${state.learningBank.length} / 100건).`,
   };
   render();
 }
@@ -860,9 +996,14 @@ function handleExportLearningJson(): void {
   URL.revokeObjectURL(url);
 }
 
-function handleCellKeyNav(e: KeyboardEvent, row: number, col: number): void {
+function handleCellKeyNav(e: KeyboardEvent, row: number, col: number, cellId: string): void {
   const active = getActiveItem();
   if (!active?.result) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    confirmCell(cellId, true);
+    return;
+  }
   if (e.target instanceof HTMLTextAreaElement && e.key === "Enter" && e.shiftKey) return;
 
   let nextR = row;
@@ -908,9 +1049,11 @@ function renderLeftSidebar(active: BatchItem | null): string {
   const doneCount = state.items.filter((x) => x.status === "done" && x.result).length;
   const totalCount = state.items.length;
   const pendingCount = state.items.filter((x) => x.status === "queued" || x.status === "processing").length;
-  const lowN = active?.result ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const lowN = active?.result ? active.cells.filter((c) => isCellPendingReview(c)).length : 0;
   const edN = active?.result ? active.cells.filter((c) => c.edited).length : 0;
-  const totalEdN = getAllEditedEntries().length;
+  const totalFbN = getAllFeedbackEntries().length;
+  const selCell = active?.cells.find((c) => c.cell_id === active.selectedCellId) ?? null;
+  const selPending = Boolean(selCell && isCellPendingReview(selCell));
   const bankN = state.learningBank.length;
   const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
   const rotTag =
@@ -929,7 +1072,7 @@ function renderLeftSidebar(active: BatchItem | null): string {
       } else if (item.status === "error") {
         badgeHtml = `<span class="queue-badge qb-err">오류</span>`;
       } else {
-        const lN = item.cells.filter((c) => c.needs_review && !c.edited).length;
+        const lN = item.cells.filter((c) => isCellPendingReview(c)).length;
         badgeHtml = `<span class="queue-badge ${lN > 0 ? "qb-warn" : "qb-ok"}" data-qbadge="${esc(item.id)}">${
           lN > 0 ? `확인 ${lN}` : "완료"
         }</span>`;
@@ -1006,6 +1149,10 @@ function renderLeftSidebar(active: BatchItem | null): string {
             <button type="button" class="btn btn-warn-soft btn-xs w-full" id="btn-jump-review" ${lowN === 0 ? "disabled" : ""}>
               ${lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨"}
             </button>
+            <div class="sb-btn-row">
+              <button type="button" class="btn btn-success btn-xs flex-1" id="btn-confirm-active-cell" ${!selPending ? "disabled" : ""} title="선택한 확인 필요 셀을 맞음 처리 (Ctrl+Enter)">✓ 맞음 확인</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-confirm-all-review" ${lowN === 0 ? "disabled" : ""} title="남은 확인 필요 셀을 한 번에 모두 맞음 처리">모두 맞음</button>
+            </div>
             <button type="button" class="btn btn-ghost btn-xs w-full" id="btn-toggle-focus">
               ${state.onlyReviewFocus ? "전체 셀 보기" : "확인 셀만 강조"}
             </button>
@@ -1047,8 +1194,8 @@ function renderLeftSidebar(active: BatchItem | null): string {
             </div>
             <div class="mini-progress"><div class="mini-progress-fill" style="width:${bankPct}%"></div></div>
             <button type="button" class="btn btn-primary btn-xs w-full" id="btn-save-learning" ${
-              totalEdN === 0 || state.savingAl ? "disabled" : ""
-            }>${state.savingAl ? "저장 중..." : `수정 ${totalEdN}건 오답 저장`}</button>
+              totalFbN === 0 || state.savingAl ? "disabled" : ""
+            }>${state.savingAl ? "저장 중..." : `검수 ${totalFbN}건 학습 저장`}</button>
             <div class="sb-btn-row">
               <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""}>
                 JSON (${bankN})
@@ -1066,7 +1213,7 @@ function renderLeftSidebar(active: BatchItem | null): string {
 
 function renderRightSidebar(active: BatchItem | null): string {
   const res = active?.result ?? null;
-  const lowN = res && active ? active.cells.filter((c) => c.needs_review && !c.edited).length : 0;
+  const lowN = res && active ? active.cells.filter((c) => isCellPendingReview(c)).length : 0;
   const edN = res && active ? active.cells.filter((c) => c.edited).length : 0;
   const metaLinesHtml =
     active?.metadataLines
@@ -1157,8 +1304,9 @@ function renderRightSidebar(active: BatchItem | null): string {
 
           <div class="sb-section sb-legend">
             <div><span class="lg-dot lg-warn"></span> 노란 칸 = 확인 필요</div>
+            <div><span class="lg-dot lg-ok"></span> 초록 칸 = 맞음 확인됨</div>
             <div><span class="lg-dot lg-edit"></span> 파란 칸 = 수정됨</div>
-            <div class="mono" style="margin-top:4px;color:var(--muted)">Enter·↑↓·Tab 셀 이동</div>
+            <div class="mono" style="margin-top:4px;color:var(--muted)">Enter 이동 · Ctrl+Enter 맞음</div>
           </div>
         `
             : ""
@@ -1232,13 +1380,15 @@ function renderCenterStage(active: BatchItem | null): string {
         "bbox",
         c.edited
           ? "box-edited"
-          : c.cell_type === "empty"
-            ? "box-empty"
-            : c.cell_type === "header" || c.cell_type === "metadata"
-              ? "box-header"
-              : c.needs_review
-                ? "box-warn"
-                : "",
+          : c.confirmed
+            ? "box-confirmed"
+            : c.cell_type === "empty"
+              ? "box-empty"
+              : c.cell_type === "header" || c.cell_type === "metadata"
+                ? "box-header"
+                : isCellPendingReview(c)
+                  ? "box-warn"
+                  : "",
         active.selectedCellId === c.cell_id ? "box-selected" : "",
       ]
         .filter(Boolean)
@@ -1270,8 +1420,9 @@ function renderCenterStage(active: BatchItem | null): string {
       }
 
       const inv = isStrictNumericMode() && !ALLOWED_REGEX.test(cell.text);
-      const warn = cell.needs_review && !cell.edited;
-      const dim = state.onlyReviewFocus && !warn && !cell.edited;
+      const warn = isCellPendingReview(cell);
+      const confirmed = Boolean(cell.confirmed && !cell.edited);
+      const dim = state.onlyReviewFocus && !warn && !cell.edited && !confirmed;
       const isHeader = cell.cell_type === "header";
       const isMeta = cell.cell_type === "metadata";
       const isEmpty = cell.cell_type === "empty";
@@ -1283,6 +1434,7 @@ function renderCenterStage(active: BatchItem | null): string {
         isMeta ? "is-meta" : "",
         isEmpty ? "is-empty-cell" : "",
         warn ? "is-warn" : "",
+        confirmed ? "is-confirmed" : "",
         cell.edited ? "is-edited" : "",
         inv ? "is-invalid" : "",
         active.selectedCellId === cell.cell_id ? "is-selected" : "",
@@ -1295,9 +1447,11 @@ function renderCenterStage(active: BatchItem | null): string {
         ? `<span class="cell-flag flag-err">!</span>`
         : cell.edited
           ? `<span class="cell-flag flag-edit"></span>`
-          : warn
-            ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
-            : `<span class="cell-flag"></span>`;
+          : confirmed
+            ? `<span class="cell-flag flag-ok">✓</span>`
+            : warn
+              ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
+              : `<span class="cell-flag"></span>`;
 
       const spanAttr = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ""}${cSpan > 1 ? ` colspan="${cSpan}"` : ""}`;
       const useTextarea = cell.text.includes("\n");
@@ -1314,7 +1468,9 @@ function renderCenterStage(active: BatchItem | null): string {
         : `<input type="text" class="${inputCls}" data-edit-cell="${esc(cell.cell_id)}"
             data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />`;
 
-      const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${cell.edited ? " (수정됨)" : ""}`;
+      const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${
+        cell.edited ? " (수정됨)" : confirmed ? " (맞음 확인)" : ""
+      }`;
       tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
     }
     return `<tr><th class="row-hdr">${r + 1}</th>${tds.join("")}</tr>`;
@@ -1681,6 +1837,11 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-jump-review")?.addEventListener("click", jumpToNextReviewCell);
+  document.getElementById("btn-confirm-active-cell")?.addEventListener("click", () => {
+    const active = getActiveItem();
+    if (active?.selectedCellId) confirmCell(active.selectedCellId, true);
+  });
+  document.getElementById("btn-confirm-all-review")?.addEventListener("click", confirmAllRemainingReviewCells);
   document.getElementById("btn-toggle-focus")?.addEventListener("click", () => {
     state.onlyReviewFocus = !state.onlyReviewFocus;
     render();
@@ -1701,7 +1862,7 @@ function bindEvents(): void {
     const r = Number(inp.dataset.row);
     const c = Number(inp.dataset.col);
     inp.addEventListener("focus", () => selectCell(id, false, true));
-    inp.addEventListener("keydown", (e) => handleCellKeyNav(e as KeyboardEvent, r, c));
+    inp.addEventListener("keydown", (e) => handleCellKeyNav(e as KeyboardEvent, r, c, id));
     inp.addEventListener("input", () => {
       const active = getActiveItem();
       const cell = active?.cells.find((x) => x.cell_id === id);
@@ -1709,6 +1870,7 @@ function bindEvents(): void {
       const orig = cell.original_text ?? cell.text;
       cell.text = inp.value;
       cell.edited = inp.value !== orig;
+      if (cell.edited) cell.confirmed = false;
       syncCellVisual(cell);
     });
   });

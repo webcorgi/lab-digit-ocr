@@ -50,7 +50,8 @@ gcloud run deploy $ServiceName `
     --max-instances=3 `
     --cpu=1 `
     --memory=1Gi `
-    --concurrency=10 `
+    --cpu-boost `
+    --concurrency=2 `
     --timeout=180 `
     --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=$AllowedOrigins"
 if ($LASTEXITCODE -ne 0) { throw "Cloud Run deploy failed." }

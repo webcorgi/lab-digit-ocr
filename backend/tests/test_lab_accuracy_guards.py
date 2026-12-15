@@ -6,7 +6,7 @@ from PIL import Image, ImageDraw
 
 from app.inference import apply_column_decimal_consistency
 from app.schemas import CellResult
-from app.table_structure import strip_cell_border_coords
+from app.table_structure import cell_has_ink, strip_cell_border_coords
 
 
 def _make_num_cell(row: int, col: int, text: str, conf: float = 0.99) -> CellResult:
@@ -88,3 +88,20 @@ def test_column_decimal_consistency_recovers_faint_dots_and_preserves_integers()
 
     # Mixed scale column untouched
     assert [by_rc[(r, 4)] for r in range(1, 11)] == mix_vals
+
+
+def test_cell_has_ink_rejects_blank_gray_cell_and_keeps_small_digit():
+    """Blank gray-shaded cells with residual border shading must be empty, while a small '1' must be kept."""
+    # 1. Blank gray-shaded cell (like 과경/과고) with 3px printed border + soft 5px edge shadow
+    blank = Image.new("L", (110, 68), color=196)
+    dr = ImageDraw.Draw(blank)
+    dr.rectangle([0, 0, 109, 67], outline=35, width=3)
+    dr.rectangle([3, 3, 106, 64], outline=162, width=3)  # anti-aliased inner border shadow
+    assert cell_has_ink(blank, is_header=False) is False
+
+    # 2. Same gray-shaded cell containing a thin small handwritten '1'
+    with_one = blank.copy()
+    dr2 = ImageDraw.Draw(with_one)
+    dr2.line([(54, 20), (54, 48)], fill=58, width=3)
+    assert cell_has_ink(with_one, is_header=False) is True
+

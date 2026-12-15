@@ -20,7 +20,8 @@ from app.charset import ALLOWED_CHAR_SET, softmax
 def _create_cpu_session(onnx_path: Path) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     cpu_cnt = os.cpu_count() or 1
-    opts.intra_op_num_threads = min(2, max(1, cpu_cnt))
+    env_threads = os.getenv("ORT_INTRA_OP_THREADS")
+    opts.intra_op_num_threads = int(env_threads) if (env_threads and env_threads.isdigit()) else min(2, max(1, cpu_cnt))
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     return ort.InferenceSession(
@@ -69,7 +70,7 @@ class DBNetTextDetector:
     _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
     _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-    def __init__(self, model_path: Path, target_long_side: int = 832, thresh: float = 0.28) -> None:
+    def __init__(self, model_path: Path, target_long_side: int = 704, thresh: float = 0.28) -> None:
         self.session = _create_cpu_session(model_path)
         self.input_name = self.session.get_inputs()[0].name
         self.target_long_side = target_long_side
@@ -237,13 +238,31 @@ class KoreanPPOCRRecognizer:
         out = self.session.run(None, {self.input_name: x[None, :, :, :]})[0][0]
         return self._decode_logits(out, numeric_only=numeric_only)
 
+    @staticmethod
+    def _split_width_chunks(
+        prepared: list[tuple[int, np.ndarray, int]],
+        batch_size: int,
+        max_ratio: float = 1.65,
+    ) -> list[list[tuple[int, np.ndarray, int]]]:
+        """Group width-sorted crops into mini-batches without padding narrow labels to a single wide banner."""
+        chunks: list[list[tuple[int, np.ndarray, int]]] = []
+        cur: list[tuple[int, np.ndarray, int]] = []
+        for item in prepared:
+            if cur and (len(cur) >= batch_size or item[2] > max(cur[0][2] * max_ratio, cur[0][2] + 64)):
+                chunks.append(cur)
+                cur = []
+            cur.append(item)
+        if cur:
+            chunks.append(cur)
+        return chunks
+
     def recognize_batch(
         self,
         crops: list[Image.Image],
         batch_size: int = 16,
         numeric_only: bool = False,
     ) -> list[tuple[str, float, list[float]]]:
-        """Width-sorted batched CPU inference for dramatically lower latency on large tables."""
+        """Width-sorted adaptive-bucketed batched CPU inference for dramatically lower latency."""
         n = len(crops)
         results: list[tuple[str, float, list[float]]] = [("", 0.0, [])] * n
         prepared: list[tuple[int, np.ndarray, int]] = []
@@ -259,8 +278,7 @@ class KoreanPPOCRRecognizer:
         prepared.sort(key=lambda item: item[2])
         th = self.input_height
 
-        for start in range(0, len(prepared), batch_size):
-            chunk = prepared[start : start + batch_size]
+        for chunk in self._split_width_chunks(prepared, batch_size):
             max_w = max(item[2] for item in chunk)
             # Round up to multiple of 8 for SIMD alignment
             pad_w = max(16, ((max_w + 7) // 8) * 8)
@@ -303,8 +321,7 @@ class KoreanPPOCRRecognizer:
         prepared.sort(key=lambda item: item[2])
         th = self.input_height
 
-        for start in range(0, len(prepared), batch_size):
-            chunk = prepared[start : start + batch_size]
+        for chunk in self._split_width_chunks(prepared, batch_size):
             max_w = max(item[2] for item in chunk)
             pad_w = max(16, ((max_w + 7) // 8) * 8)
             batch_tensor = np.zeros((len(chunk), 3, th, pad_w), dtype=np.float32)

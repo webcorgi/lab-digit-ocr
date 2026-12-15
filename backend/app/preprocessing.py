@@ -285,7 +285,7 @@ def crop_cell_for_recognizer(
 def encode_crop_base64(
     image: Image.Image,
     bbox: tuple[int, int, int, int],
-    max_width: int = 192,
+    max_width: int = 160,
 ) -> str:
     """Encode cropped cell image as compact base64 PNG data URI for UI review & Active Learning."""
     x1, y1, x2, y2 = bbox
@@ -300,6 +300,6 @@ def encode_crop_base64(
         crop = crop.resize((max_width, max(16, int(round(crop.height * scale)))), Image.Resampling.BILINEAR)
 
     buf = io.BytesIO()
-    crop.save(buf, format="PNG", optimize=True)
+    crop.save(buf, format="PNG", compress_level=1)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{b64}"

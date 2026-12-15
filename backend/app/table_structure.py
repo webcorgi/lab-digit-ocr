@@ -690,9 +690,10 @@ def clean_cell_crop(
     whiten: bool = False,
     pad_white_frac: float = 0.0,
     tight_if_sparse: bool = False,
+    border_coords: tuple[int, int, int, int] | None = None,
 ) -> Image.Image:
     """Strip printed table borders and optionally normalize gray-shaded paper contrast."""
-    l, t, r, b = strip_cell_border_coords(crop)
+    l, t, r, b = border_coords if border_coords is not None else strip_cell_border_coords(crop)
     sub_rgb = crop.convert("RGB").crop((l, t, r, b))
 
     # On large wide high-res cells where ink occupies a small sub-region, tighten with clean margin
@@ -854,13 +855,38 @@ def split_two_line_header_crop(crop: Image.Image) -> list[Image.Image]:
     return [crop]
 
 
-def cell_has_ink(crop: Image.Image, is_header: bool = False) -> bool:
-    """Detect genuine ink inside a cell after stripping borders; handles faint pencil & gray shading."""
-    l, t, r, b = strip_cell_border_coords(crop)
+def cell_has_ink(
+    crop: Image.Image,
+    is_header: bool = False,
+    border_coords: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Detect genuine ink inside a cell after stripping borders; rejects blank gray-shaded cells."""
+    l, t, r, b = border_coords if border_coords is not None else strip_cell_border_coords(crop)
     gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
     h, w = gray.shape
     if h < 4 or w < 4:
         return False
+
+    # High/medium-res non-header body cells: inspect clean interior (~11% Y, ~9% X margin)
+    # so residual border anti-aliasing & gray-cell edge shadows never trigger phantom '1' reads.
+    if not is_header and min(h, w) >= 30:
+        my = max(2, int(round(h * 0.11)))
+        mx = max(2, int(round(w * 0.09)))
+        if (h - 2 * my) >= 8 and (w - 2 * mx) >= 8:
+            inner = gray[my : h - my, mx : w - mx]
+            bg = float(np.percentile(inner, 88))
+            p01 = float(np.percentile(inner, 1))
+            if (bg - p01) < 27.0:
+                return False
+            dark = (bg - inner) > 25.0
+            n_dark = int(dark.sum())
+            ink_ratio = float(dark.mean())
+            min_px = 10 if min(h, w) >= 44 else 6
+            if n_dark < min_px or ink_ratio < 0.0035 or ink_ratio > 0.88:
+                return False
+            adj_h = int((dark[:, :-1] & dark[:, 1:]).sum())
+            adj_v = int((dark[:-1, :] & dark[1:, :]).sum())
+            return (adj_h + adj_v) >= 4
 
     my = 1 if h >= 8 else 0
     mx = 1 if w >= 8 else 0
@@ -870,7 +896,7 @@ def cell_has_ink(crop: Image.Image, is_header: bool = False) -> bool:
 
     bg = float(np.percentile(inner, 88))
     flat = inner.ravel()
-    # Check 5th-darkest pixel (not p02) so a small single digit ('0', '1') inside a wide high-res cell is NEVER skipped
+    # Check 5th-darkest pixel (not p02) so a small single digit ('0', '1') inside a wide cell is NEVER skipped
     k_dark = min(len(flat) - 1, 4 if (is_header or min(h, w) < 20) else 5)
     dark_ref = float(np.partition(flat, k_dark)[k_dark])
     if (bg - dark_ref) < (14.5 if is_header else 18.0):
@@ -894,9 +920,12 @@ def cell_has_ink(crop: Image.Image, is_header: bool = False) -> bool:
     return True
 
 
-def is_vertical_arrow_only(crop: Image.Image) -> bool:
+def is_vertical_arrow_only(
+    crop: Image.Image,
+    border_coords: tuple[int, int, int, int] | None = None,
+) -> bool:
     """Detect cells containing only a thin vertical ditto/arrow line (e.g., downward arrow in lab logs)."""
-    l, t, r, b = strip_cell_border_coords(crop)
+    l, t, r, b = border_coords if border_coords is not None else strip_cell_border_coords(crop)
     gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
     h, w = gray.shape
     if h < 8 or w < 8:

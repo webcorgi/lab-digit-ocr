@@ -16,6 +16,9 @@
   --edit-bg: #dbeafe;
   --edit-border: #2563eb;
   --edit-text: #1d4ed8;
+  --ok-bg: #ecfdf5;
+  --ok-border: #10b981;
+  --ok-text: #047857;
   --err-bg: #fee2e2;
   --err-border: #ef4444;
   --err-text: #b91c1c;
@@ -720,6 +723,36 @@ body.is-resizing-v * {
   color: var(--edit-text);
 }
 
+.focus-conf.is-ok-txt {
+  color: var(--ok-text);
+}
+
+.focus-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.focus-shortcut-hint {
+  font-size: 0.64rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.confirmed-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 7px;
+  border-radius: 5px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  background: var(--ok-bg);
+  border: 1px solid #a7f3d0;
+  color: var(--ok-text);
+}
+
 .crop-box {
   background: #ffffff;
   border: 1px solid var(--border-strong);
@@ -822,6 +855,11 @@ body.is-resizing-v * {
 .lg-edit {
   background: var(--edit-bg);
   border: 1px solid var(--edit-border);
+}
+
+.lg-ok {
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
 }
 
 /* Center Column & Sleek Edge Toggle Tabs (0px vertical height overhead) */
@@ -1113,6 +1151,11 @@ body.is-resizing-v * {
   background: rgba(37, 99, 235, 0.16);
 }
 
+.bbox.box-confirmed {
+  border-color: var(--ok-border);
+  background: rgba(16, 185, 129, 0.14);
+}
+
 .bbox.box-selected {
   border: 2px solid var(--primary);
   background: rgba(37, 99, 235, 0.18);
@@ -1255,6 +1298,10 @@ body.is-resizing-v * {
   background: var(--warn-bg);
 }
 
+.cell-td.is-confirmed {
+  background: var(--ok-bg);
+}
+
 .cell-td.is-edited {
   background: var(--edit-bg);
 }
@@ -1346,6 +1393,14 @@ body.is-resizing-v * {
   border-radius: 50%;
   background: var(--edit-border);
   top: 2px;
+  left: 2px;
+}
+
+.cell-flag.flag-ok {
+  color: var(--ok-text);
+  font-size: 9px;
+  font-weight: 800;
+  top: 1px;
   left: 2px;
 }
 
