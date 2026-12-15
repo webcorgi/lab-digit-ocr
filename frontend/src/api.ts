@@ -1,5 +1,7 @@
 import type {
+  ActiveLearningStats,
   CellResult,
+  CloudFeedbackResponse,
   FeedbackBatchResponse,
   HealthResponse,
   RecognitionMode,
@@ -11,8 +13,16 @@ const DEFAULT_API_BASE = (
   import.meta.env.VITE_API_BASE_URL || "https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app"
 ).replace(/\/+$/, "");
 
+const DEFAULT_AL_WORKER_URL = (
+  import.meta.env.VITE_AL_WORKER_URL || "https://lab-digit-ocr-al-worker.corg-lab-ocr.workers.dev"
+).replace(/\/+$/, "");
+
 export function getDefaultApiBaseUrl(): string {
   return DEFAULT_API_BASE;
+}
+
+export function getActiveLearningWorkerUrl(): string {
+  return DEFAULT_AL_WORKER_URL;
 }
 
 function normalizeBase(url: string): string {
@@ -222,4 +232,37 @@ export async function submitActiveLearningFeedback(
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as FeedbackBatchResponse;
+}
+
+export async function fetchActiveLearningStats(): Promise<ActiveLearningStats> {
+  const res = await fetch(`${DEFAULT_AL_WORKER_URL}/api/stats`, { method: "GET" });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as ActiveLearningStats;
+}
+
+export async function syncFeedbackToCloud(
+  sourceFilename: string,
+  cells: CellResult[]
+): Promise<CloudFeedbackResponse> {
+  const samples = cells
+    .filter((c) => c.crop_base64 && c.text.trim().length > 0)
+    .map((c) => ({
+      cell_id: c.cell_id,
+      original_text: c.original_text ?? c.text,
+      corrected_text: c.text.trim(),
+      confidence: c.confidence,
+      action_type: c.edited ? "edited" : "confirmed",
+      crop_base64: c.crop_base64 as string,
+    }));
+
+  const res = await fetch(`${DEFAULT_AL_WORKER_URL}/api/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source_filename: sourceFilename,
+      samples,
+    }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as CloudFeedbackResponse;
 }

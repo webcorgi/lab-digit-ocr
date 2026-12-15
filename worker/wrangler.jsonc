@@ -1,0 +1,28 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "lab-digit-ocr-al-worker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lab-digit-ocr-al",
+      "database_id": "427d903e-983d-4070-b5cd-e5a971cfa62f"
+    }
+  ],
+  "triggers": {
+    "crons": ["0 18 * * *"]
+  },
+  "vars": {
+    "ALLOWED_ORIGINS": "https://lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173",
+    "GITHUB_REPO": "webcorgi/lab-digit-ocr",
+    "GITHUB_WORKFLOW": "nightly-retrain.yml"
+  }
+}

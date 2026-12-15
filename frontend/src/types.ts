@@ -67,3 +67,23 @@ export interface FeedbackBatchResponse {
   retrain_target_samples: number;
   retrain_recommended: boolean;
 }
+
+export interface ActiveLearningStats {
+  total_count: number;
+  pending_count: number;
+  trained_count: number;
+  last_feedback_at: string | null;
+  last_run: {
+    id: number;
+    triggered_at: string;
+    pending_count: number;
+    status: string;
+    details: string | null;
+  } | null;
+  schedule_kst: string;
+}
+
+export interface CloudFeedbackResponse extends ActiveLearningStats {
+  saved_count: number;
+  rejected_count: number;
+}

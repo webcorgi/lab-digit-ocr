@@ -1,0 +1,208 @@
+name: Nightly Active Learning Retrain & Auto-Deploy
+
+on:
+  schedule:
+    # Runs daily at 03:00 KST (18:00 UTC); skips in 3 seconds if no new corrections arrived
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      force_train:
+        description: "신규 수정이 0건이어도 강제 검증 실행"
+        type: boolean
+        default: false
+      skip_deploy:
+        description: "학습·검증만 테스트하고 Cloud Run 배포 생략 (드라이런)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: lab-digit-ocr-nightly-retrain
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check-pending:
+    name: Check Pending D1 Corrections
+    runs-on: ubuntu-latest
+    outputs:
+      should_train: ${{ steps.check.outputs.should_train }}
+      pending_count: ${{ steps.check.outputs.pending_count }}
+    steps:
+      - name: Query Cloudflare D1 pending feedback count
+        id: check
+        env:
+          AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
+          FORCE_TRAIN: ${{ inputs.force_train || false }}
+        run: |
+          RESP=$(curl -fsSL -A "lab-digit-ocr-retrainer/1.0" "${AL_WORKER_URL}/api/stats")
+          echo "D1 Stats: $RESP"
+          PENDING=$(echo "$RESP" | python3 -c "import sys, json; print(int(json.load(sys.stdin).get('pending_count', 0)))")
+          echo "pending_count=$PENDING" >> "$GITHUB_OUTPUT"
+          if [ "$PENDING" -ge 1 ] || [ "$FORCE_TRAIN" = "true" ]; then
+            echo "should_train=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_train=false" >> "$GITHUB_OUTPUT"
+            echo "No new corrections since last run -> skipping training (0 compute wasted)."
+          fi
+
+  retrain-and-deploy:
+    name: Fine-Tune PARSeq-Tiny, Verify Gate & Deploy Cloud Run
+    needs: check-pending
+    if: needs.check-pending.outputs.should_train == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache torch.hub (baudm/parseq)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch
+          key: parseq-torch-hub-v1
+
+      - name: Install CPU-only PyTorch, ONNX & Backend Test Deps
+        run: |
+          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu torchvision==0.20.1+cpu
+          pip install --no-cache-dir timm==0.9.16 onnx onnxruntime pillow numpy pytest httpx fastapi uvicorn openpyxl pydantic pydantic-settings python-multipart
+
+      - name: Download Replay Pack & Base Checkpoint from Private Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/release_assets
+          gh release download replay-pack-v1 \
+            --pattern "replay_pack.tar.gz" \
+            --pattern "base_parseq.pt" \
+            --dir /tmp/release_assets --clobber
+
+      - name: Run Cumulative Replay Fine-Tune + Quality Regression Gate
+        id: train
+        env:
+          AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
+          AL_ADMIN_SECRET: ${{ secrets.AL_ADMIN_SECRET }}
+          FORCE_FLAG: ${{ inputs.force_train == true && '--force' || '' }}
+        run: |
+          python -u training/nightly_retrain_pipeline.py \
+            --worker-url "$AL_WORKER_URL" \
+            --replay-tar /tmp/release_assets/replay_pack.tar.gz \
+            --base-ckpt /tmp/release_assets/base_parseq.pt \
+            --out-ckpt /tmp/updated_parseq.pt \
+            --export-dir backend/models \
+            --summary-json /tmp/retrain_summary.json \
+            --epochs 2 --lr 3e-5 --freeze-blocks 4 $FORCE_FLAG
+          cat /tmp/retrain_summary.json
+          PASSED=$(python3 -c "import json; print(str(json.load(open('/tmp/retrain_summary.json')).get('gate_passed', False)).lower())")
+          echo "gate_passed=$PASSED" >> "$GITHUB_OUTPUT"
+
+      - name: Run Backend Unit & Accuracy Guard Tests (20 tests)
+        if: steps.train.outputs.gate_passed == 'true'
+        run: |
+          PYTHONPATH=backend pytest -v backend/tests
+
+      - name: Authenticate to Google Cloud
+        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build Slim Docker (< 0.5 GB), Push, Deploy Cloud Run & Purge Old Digests
+        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        run: |
+          PROJECT_ID="lab-digit-ocr-corg"
+          REGION="asia-east1"
+          REPO="lab-digit-ocr"
+          SERVICE="lab-digit-ocr-api"
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}:latest"
+
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" ./backend
+
+          SIZE_BYTES=$(docker image inspect "$IMAGE" --format "{{.Size}}")
+          SIZE_MB=$((SIZE_BYTES / 1048576))
+          echo "Built Docker image size: ${SIZE_MB} MB (Constraint: < 500 MB)"
+          if [ "$SIZE_MB" -ge 500 ]; then
+            echo "ERROR: Docker image exceeds 500 MB free-tier limit!"
+            exit 1
+          fi
+
+          docker push "$IMAGE"
+          gcloud run deploy "$SERVICE" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --image="$IMAGE" \
+            --platform=managed \
+            --allow-unauthenticated \
+            --min-instances=0 \
+            --max-instances=3 \
+            --cpu=1 \
+            --memory=1Gi \
+            --cpu-boost \
+            --concurrency=2 \
+            --timeout=180 \
+            --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173"
+
+          # Immediately purge older untagged digests to keep Artifact Registry <= 135 MB (< 0.5 GB free tier!)
+          DIGESTS=$(gcloud artifacts docker images list "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}" \
+            --include-tags --sort-by="~UPDATE_TIME" --format="value(version)" | tail -n +2)
+          for D in $DIGESTS; do
+            echo "Purging old digest: $D"
+            gcloud artifacts docker images delete \
+              "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}@${D}" --quiet --delete-tags || true
+          done
+
+      - name: Update Base Checkpoint Release, Commit Model & Mark D1 Samples Trained
+        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
+          AL_ADMIN_SECRET: ${{ secrets.AL_ADMIN_SECRET }}
+        run: |
+          cp /tmp/updated_parseq.pt /tmp/base_parseq.pt
+          gh release upload replay-pack-v1 /tmp/base_parseq.pt --clobber
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add backend/models/recognizer.onnx backend/models/model_meta.json
+          if ! git diff --cached --quiet; then
+            DETAILS=$(python3 -c "import json; print(json.load(open('/tmp/retrain_summary.json')).get('details', ''))")
+            git commit -m "chore(model): nightly active-learning update (${DETAILS}) [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          python3 - <<'PY'
+          import json, os, urllib.request
+          summary = json.load(open("/tmp/retrain_summary.json"))
+          payload = json.dumps({
+              "sample_keys": summary.get("pending_keys", []),
+              "pending_count": summary.get("pending_count", 0),
+              "status": "succeeded",
+              "details": summary.get("details", ""),
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              f"{os.environ['AL_WORKER_URL'].rstrip('/')}/api/mark-trained",
+              data=payload,
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {os.environ['AL_ADMIN_SECRET']}",
+                  "User-Agent": "lab-digit-ocr-retrainer/1.0",
+                  "Content-Type": "application/json",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("Marked D1 trained:", r.read().decode("utf-8"))
+          PY

@@ -1,12 +1,15 @@
 import {
   downloadBatchExcel,
   downloadExcel,
+  fetchActiveLearningStats,
   fetchHealth,
+  getActiveLearningWorkerUrl,
   getDefaultApiBaseUrl,
   recognizeImage,
-  submitActiveLearningFeedback,
+  syncFeedbackToCloud,
 } from "./api";
 import type {
+  ActiveLearningStats,
   CellResult,
   HealthResponse,
   RecognitionMode,
@@ -101,6 +104,8 @@ interface AppState {
   queueRunning: boolean;
   exporting: boolean;
   savingAl: boolean;
+  alStats: ActiveLearningStats | null;
+  alSyncStatus: "idle" | "queued" | "syncing" | "synced" | "error";
   onlyReviewFocus: boolean;
   toast: { type: "ok" | "err"; text: string } | null;
   learningBank: SavedCorrection[];
@@ -189,6 +194,8 @@ const state: AppState = {
   queueRunning: false,
   exporting: false,
   savingAl: false,
+  alStats: null,
+  alSyncStatus: "idle",
   onlyReviewFocus: false,
   toast: null,
   learningBank: loadLearningBank(),
@@ -360,6 +367,194 @@ function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
       resolve(new File([blob], spec.name, { type: "image/png" }));
     }, "image/png");
   });
+}
+
+let autoSyncTimer: number | null = null;
+const syncedFingerprints = new Map<string, string>();
+const AUTO_SYNC_DEBOUNCE_MS = 10_000;
+
+function cellSyncFingerprint(c: CellResult): string {
+  return `${c.text.trim()}|${c.edited ? 1 : 0}|${c.confirmed ? 1 : 0}`;
+}
+
+function getDirtyNumericFeedbackEntries(): Array<{ item: BatchItem; cell: CellResult; fpKey: string; fpVal: string }> {
+  const out: Array<{ item: BatchItem; cell: CellResult; fpKey: string; fpVal: string }> = [];
+  for (const item of state.items) {
+    for (const cell of item.cells) {
+      if (!(cell.edited || (cell.confirmed && cell.needs_review))) continue;
+      const trimmed = cell.text.trim();
+      if (!cell.crop_base64 || !trimmed || !ALLOWED_REGEX.test(trimmed) || trimmed.length > 12) continue;
+      const fpKey = `${item.id}:${cell.cell_id}`;
+      const fpVal = cellSyncFingerprint(cell);
+      if (syncedFingerprints.get(fpKey) !== fpVal) {
+        out.push({ item, cell, fpKey, fpVal });
+      }
+    }
+  }
+  return out;
+}
+
+function updateAutoSyncIndicator(): void {
+  const dirtyN = getDirtyNumericFeedbackEntries().length;
+  const stEl = document.getElementById("al-sync-status");
+  if (stEl) {
+    if (state.alSyncStatus === "syncing") {
+      stEl.textContent = "자동 저장 중...";
+      stEl.className = "al-sync-pill is-syncing";
+    } else if (dirtyN > 0) {
+      stEl.textContent = `미전송 ${dirtyN}건 · 10초 뒤 자동저장`;
+      stEl.className = "al-sync-pill is-queued";
+    } else if (state.alSyncStatus === "error") {
+      stEl.textContent = "저장 재시도 대기";
+      stEl.className = "al-sync-pill is-err";
+    } else {
+      stEl.textContent = "✓ 자동 누적 활성";
+      stEl.className = "al-sync-pill is-ok";
+    }
+  }
+  const pendEl = document.getElementById("al-stat-pending");
+  if (pendEl) pendEl.textContent = String(state.alStats?.pending_count ?? 0);
+  const trainEl = document.getElementById("al-stat-trained");
+  if (trainEl) trainEl.textContent = String(state.alStats?.trained_count ?? 0);
+  const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
+  if (saveBtn) {
+    saveBtn.disabled = dirtyN === 0 || state.savingAl;
+    saveBtn.textContent = state.savingAl
+      ? "저장 중..."
+      : dirtyN > 0
+        ? `지금 저장 (${dirtyN}건)`
+        : "모두 자동 저장됨";
+  }
+}
+
+function scheduleAutoSync(): void {
+  const dirty = getDirtyNumericFeedbackEntries();
+  if (dirty.length === 0) {
+    updateAutoSyncIndicator();
+    return;
+  }
+  state.alSyncStatus = "queued";
+  updateAutoSyncIndicator();
+  if (autoSyncTimer !== null) {
+    window.clearTimeout(autoSyncTimer);
+  }
+  autoSyncTimer = window.setTimeout(() => {
+    autoSyncTimer = null;
+    void flushAutoSync(false);
+  }, AUTO_SYNC_DEBOUNCE_MS);
+}
+
+async function refreshActiveLearningStats(): Promise<void> {
+  try {
+    state.alStats = await fetchActiveLearningStats();
+    updateAutoSyncIndicator();
+  } catch {
+    // ignore transient offline fetch
+  }
+}
+
+async function flushAutoSync(showToast = false): Promise<void> {
+  if (autoSyncTimer !== null) {
+    window.clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+  const dirty = getDirtyNumericFeedbackEntries();
+  if (dirty.length === 0 || state.savingAl) {
+    updateAutoSyncIndicator();
+    return;
+  }
+
+  state.savingAl = true;
+  state.alSyncStatus = "syncing";
+  updateAutoSyncIndicator();
+
+  // Group dirty cells by source image filename (1 compact batch POST per sheet)
+  const byFile = new Map<string, Array<{ cell: CellResult; fpKey: string; fpVal: string }>>();
+  const now = new Date().toISOString();
+  const nextBank = [...state.learningBank];
+  const existingKeys = new Set(nextBank.map((x) => `${x.source_filename}:${x.id}`));
+
+  for (const entry of dirty) {
+    const srcName = entry.item.file.name;
+    const list = byFile.get(srcName) ?? [];
+    list.push({ cell: entry.cell, fpKey: entry.fpKey, fpVal: entry.fpVal });
+    byFile.set(srcName, list);
+
+    const localRec: SavedCorrection = {
+      id: entry.cell.cell_id,
+      saved_at: now,
+      source_filename: srcName,
+      original_text: entry.cell.original_text ?? "",
+      corrected_text: entry.cell.text.trim(),
+      confidence: entry.cell.confidence,
+      crop_base64: entry.cell.crop_base64 as string,
+    };
+    const k = `${srcName}:${entry.cell.cell_id}`;
+    if (existingKeys.has(k)) {
+      const idx = nextBank.findIndex((x) => `${x.source_filename}:${x.id}` === k);
+      if (idx >= 0) nextBank[idx] = localRec;
+    } else {
+      nextBank.push(localRec);
+      existingKeys.add(k);
+    }
+  }
+  state.learningBank = nextBank;
+  persistLearningBank(nextBank);
+
+  let syncedCount = 0;
+  let hadError = false;
+  for (const [srcName, entries] of byFile.entries()) {
+    try {
+      const resp = await syncFeedbackToCloud(
+        srcName,
+        entries.map((e) => e.cell)
+      );
+      state.alStats = resp;
+      for (const e of entries) {
+        syncedFingerprints.set(e.fpKey, e.fpVal);
+      }
+      syncedCount += resp.saved_count;
+    } catch {
+      hadError = true;
+    }
+  }
+
+  state.savingAl = false;
+  state.alSyncStatus = hadError ? "error" : "synced";
+  updateAutoSyncIndicator();
+
+  if (showToast && syncedCount > 0) {
+    setToast(
+      "ok",
+      `검수 ${syncedCount}건 자동 저장 완료 (야간 학습 대기 ${state.alStats?.pending_count ?? syncedCount}건 · 매일 03:00 실행)`
+    );
+  }
+}
+
+function beaconFlushUnsynced(): void {
+  const dirty = getDirtyNumericFeedbackEntries();
+  if (!dirty.length || typeof navigator.sendBeacon !== "function") return;
+  const byFile = new Map<string, CellResult[]>();
+  for (const e of dirty) {
+    const arr = byFile.get(e.item.file.name) ?? [];
+    arr.push(e.cell);
+    byFile.set(e.item.file.name, arr);
+  }
+  const url = `${getActiveLearningWorkerUrl()}/api/feedback`;
+  for (const [srcName, cells] of byFile.entries()) {
+    const payload = JSON.stringify({
+      source_filename: srcName,
+      samples: cells.map((c) => ({
+        cell_id: c.cell_id,
+        original_text: c.original_text ?? c.text,
+        corrected_text: c.text.trim(),
+        confidence: c.confidence,
+        action_type: c.edited ? "edited" : "confirmed",
+        crop_base64: c.crop_base64 as string,
+      })),
+    });
+    navigator.sendBeacon(url, new Blob([payload], { type: "application/json" }));
+  }
 }
 
 async function refreshHealth(): Promise<void> {
@@ -640,6 +835,7 @@ function confirmAllRemainingReviewCells(): void {
   const pending = active.cells.filter((c) => isCellPendingReview(c));
   if (pending.length === 0) return;
   for (const c of pending) c.confirmed = true;
+  scheduleAutoSync();
   setToast("ok", `남은 ${pending.length}건의 셀을 모두 '맞음'으로 확인했습니다.`);
 }
 
@@ -734,21 +930,10 @@ function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
   return out;
 }
 
-function getAllFeedbackEntries(): Array<{ item: BatchItem; cell: CellResult }> {
-  const out: Array<{ item: BatchItem; cell: CellResult }> = [];
-  for (const item of state.items) {
-    for (const cell of item.cells) {
-      if (cell.edited || (cell.confirmed && cell.needs_review)) out.push({ item, cell });
-    }
-  }
-  return out;
-}
-
 function updateSummaryChips(): void {
   const active = getActiveItem();
   const lowN = active ? active.cells.filter((c) => isCellPendingReview(c)).length : 0;
   const edN = active ? active.cells.filter((c) => c.edited).length : 0;
-  const totalFbN = getAllFeedbackEntries().length;
   const sel = active?.cells.find((c) => c.cell_id === active.selectedCellId) ?? null;
 
   document.querySelectorAll<HTMLElement>("[data-stat-low]").forEach((el) => {
@@ -760,7 +945,6 @@ function updateSummaryChips(): void {
   const jumpBtn = document.getElementById("btn-jump-review") as HTMLButtonElement | null;
   const confirmSelBtn = document.getElementById("btn-confirm-active-cell") as HTMLButtonElement | null;
   const confirmAllBtn = document.getElementById("btn-confirm-all-review") as HTMLButtonElement | null;
-  const saveBtn = document.getElementById("btn-save-learning") as HTMLButtonElement | null;
   if (jumpBtn) {
     jumpBtn.disabled = lowN === 0;
     jumpBtn.textContent = lowN > 0 ? `다음 확인 셀 (${lowN})` : "모두 확인됨";
@@ -771,10 +955,7 @@ function updateSummaryChips(): void {
   if (confirmAllBtn) {
     confirmAllBtn.disabled = lowN === 0;
   }
-  if (saveBtn) {
-    saveBtn.disabled = totalFbN === 0 || state.savingAl;
-    saveBtn.textContent = state.savingAl ? "저장 중..." : `검수 ${totalFbN}건 학습 저장`;
-  }
+  updateAutoSyncIndicator();
   if (active) {
     const qBadge = document.querySelector<HTMLElement>(`[data-qbadge="${CSS.escape(active.id)}"]`);
     if (qBadge) {
@@ -826,11 +1007,13 @@ function syncCellVisual(cell: CellResult): void {
   }
   updateSummaryChips();
   updateFocusStrip();
+  scheduleAutoSync();
 }
 
 async function copyCurrentTable(): Promise<void> {
   const active = getActiveItem();
   if (!active?.result) return;
+  void flushAutoSync(false);
   const map = new Map<string, string>();
   for (const c of active.cells) map.set(`${c.row}:${c.col}`, c.text.replace(/\n+/g, " "));
   const lines: string[] = [];
@@ -853,6 +1036,7 @@ async function copyCurrentTable(): Promise<void> {
 async function handleDownloadSingleExcel(): Promise<void> {
   const active = getActiveItem();
   if (!active?.result || state.exporting) return;
+  void flushAutoSync(false);
   state.exporting = true;
   render();
   try {
@@ -880,6 +1064,7 @@ async function handleDownloadSingleExcel(): Promise<void> {
 async function handleDownloadBatchExcel(): Promise<void> {
   const doneItems = state.items.filter((x) => x.status === "done" && x.result);
   if (!doneItems.length || state.exporting) return;
+  void flushAutoSync(false);
   if (doneItems.length === 1) {
     await handleDownloadSingleExcel();
     return;
@@ -916,62 +1101,7 @@ async function handleDownloadBatchExcel(): Promise<void> {
 }
 
 async function handleSaveCorrections(): Promise<void> {
-  const allEdits = getAllFeedbackEntries().filter(
-    ({ cell }) => Boolean(cell.crop_base64) && cell.text.trim().length > 0
-  );
-  if (!allEdits.length || state.savingAl) return;
-
-  state.savingAl = true;
-  render();
-
-  const now = new Date().toISOString();
-  const existingKeys = new Set(state.learningBank.map((x) => `${x.source_filename}:${x.id}`));
-  const nextBank = [...state.learningBank];
-  const numericByFile = new Map<string, CellResult[]>();
-
-  for (const { item, cell } of allEdits) {
-    const srcName = item.file.name;
-    const key = `${srcName}:${cell.cell_id}`;
-    const entry: SavedCorrection = {
-      id: cell.cell_id,
-      saved_at: now,
-      source_filename: srcName,
-      original_text: cell.original_text ?? "",
-      corrected_text: cell.text.trim(),
-      confidence: cell.confidence,
-      crop_base64: cell.crop_base64 as string,
-    };
-    if (existingKeys.has(key)) {
-      const idx = nextBank.findIndex((x) => `${x.source_filename}:${x.id}` === key);
-      if (idx >= 0) nextBank[idx] = entry;
-    } else {
-      nextBank.push(entry);
-      existingKeys.add(key);
-    }
-    if (ALLOWED_REGEX.test(cell.text.trim())) {
-      const bucket = numericByFile.get(srcName) ?? [];
-      bucket.push(cell);
-      numericByFile.set(srcName, bucket);
-    }
-  }
-
-  state.learningBank = nextBank;
-  persistLearningBank(nextBank);
-
-  for (const [srcName, cells] of numericByFile.entries()) {
-    try {
-      await submitActiveLearningFeedback(state.apiBaseUrl, srcName, cells);
-    } catch {
-      // local accumulator already saved safely
-    }
-  }
-
-  state.savingAl = false;
-  state.toast = {
-    type: "ok",
-    text: `검수 데이터 ${allEdits.length}건을 학습용으로 저장했습니다 (누적 ${state.learningBank.length} / 100건).`,
-  };
-  render();
+  await flushAutoSync(true);
 }
 
 function handleExportLearningJson(): void {
@@ -1051,11 +1181,28 @@ function renderLeftSidebar(active: BatchItem | null): string {
   const pendingCount = state.items.filter((x) => x.status === "queued" || x.status === "processing").length;
   const lowN = active?.result ? active.cells.filter((c) => isCellPendingReview(c)).length : 0;
   const edN = active?.result ? active.cells.filter((c) => c.edited).length : 0;
-  const totalFbN = getAllFeedbackEntries().length;
+  const dirtyN = getDirtyNumericFeedbackEntries().length;
   const selCell = active?.cells.find((c) => c.cell_id === active.selectedCellId) ?? null;
   const selPending = Boolean(selCell && isCellPendingReview(selCell));
   const bankN = state.learningBank.length;
-  const bankPct = Math.min(100, Math.round((bankN / 100) * 100));
+  const pendingCloudN = state.alStats?.pending_count ?? 0;
+  const trainedCloudN = state.alStats?.trained_count ?? 0;
+  const syncLabel =
+    state.alSyncStatus === "syncing"
+      ? "자동 저장 중..."
+      : dirtyN > 0
+        ? `미전송 ${dirtyN}건 · 10초 뒤 자동저장`
+        : state.alSyncStatus === "error"
+          ? "저장 재시도 대기"
+          : "✓ 자동 누적 활성";
+  const syncCls =
+    state.alSyncStatus === "syncing"
+      ? "is-syncing"
+      : dirtyN > 0
+        ? "is-queued"
+        : state.alSyncStatus === "error"
+          ? "is-err"
+          : "is-ok";
   const rotTag =
     active?.result && active.result.applied_rotation !== 0
       ? `<span class="rot-badge">${active.rotationOverride === "auto" ? "자동" : "수동"} ${active.result.applied_rotation}°</span>`
@@ -1189,18 +1336,25 @@ function renderLeftSidebar(active: BatchItem | null): string {
 
           <div class="sb-section">
             <div class="sb-sec-head">
-              <span class="sb-sec-title">오답 학습 누적</span>
-              <span class="mono sb-micro">${bankN}/100</span>
+              <span class="sb-sec-title">자동 학습 (D1)</span>
+              <span id="al-sync-status" class="al-sync-pill ${syncCls}">${syncLabel}</span>
             </div>
-            <div class="mini-progress"><div class="mini-progress-fill" style="width:${bankPct}%"></div></div>
-            <button type="button" class="btn btn-primary btn-xs w-full" id="btn-save-learning" ${
-              totalFbN === 0 || state.savingAl ? "disabled" : ""
-            }>${state.savingAl ? "저장 중..." : `검수 ${totalFbN}건 학습 저장`}</button>
+            <div class="sb-stat-grid">
+              <div class="stat-chip stat-chip-edit">
+                대기 <strong id="al-stat-pending" class="mono">${pendingCloudN}</strong>
+              </div>
+              <div class="stat-chip stat-chip-ok">
+                학습됨 <strong id="al-stat-trained" class="mono">${trainedCloudN}</strong>
+              </div>
+            </div>
+            <div class="sb-micro">수정·확인 시 자동 누적 · 매일 새벽 3시 자동 재학습 (1건↑)</div>
             <div class="sb-btn-row">
-              <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""}>
-                JSON (${bankN})
+              <button type="button" class="btn btn-primary btn-xs flex-1" id="btn-save-learning" ${
+                dirtyN === 0 || state.savingAl ? "disabled" : ""
+              }>${state.savingAl ? "저장 중..." : dirtyN > 0 ? `지금 저장 (${dirtyN}건)` : "모두 자동 저장됨"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-export-learning" ${bankN === 0 ? "disabled" : ""} title="로컬 백업 JSON 다운로드">
+                JSON
               </button>
-              ${bankN > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-clear-learning">비우기</button>` : ""}
             </div>
           </div>
         `
@@ -1902,5 +2056,11 @@ window.addEventListener("paste", (e) => {
   }
 });
 
+window.addEventListener("pagehide", beaconFlushUnsynced);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") beaconFlushUnsynced();
+});
+
 render();
 void refreshHealth();
+void refreshActiveLearningStats();
