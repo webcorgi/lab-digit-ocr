@@ -85,7 +85,7 @@ jobs:
       - name: Install CPU-only PyTorch, ONNX & Backend Test Deps
         run: |
           pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu torchvision==0.20.1+cpu
-          pip install --no-cache-dir timm==0.9.16 onnx onnxruntime pillow numpy pytest httpx fastapi uvicorn openpyxl pydantic pydantic-settings python-multipart
+          pip install --no-cache-dir timm 'pytorch-lightning>=2.2,<2.6' nltk einops pyyaml tqdm onnx onnxruntime pillow numpy pytest httpx fastapi uvicorn openpyxl pydantic python-multipart
 
       - name: Download Replay Pack & Base Checkpoint from Private Release
         env:
@@ -173,11 +173,11 @@ jobs:
 
           # Immediately purge older untagged digests to keep Artifact Registry <= 135 MB (< 0.5 GB free tier!)
           DIGESTS=$(gcloud artifacts docker images list "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}" \
-            --include-tags --sort-by="~UPDATE_TIME" --format="value(version)" | tail -n +2)
+            --include-tags --filter="-tags:latest" --format="value(version)")
           for D in $DIGESTS; do
-            echo "Purging old digest: $D"
+            echo "Purging old untagged digest: $D"
             gcloud artifacts docker images delete \
-              "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}@${D}" --quiet --delete-tags || true
+              "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}@${D}" --quiet || true
           done
 
       - name: Update Base Checkpoint Release, Commit Model & Mark D1 Samples Trained

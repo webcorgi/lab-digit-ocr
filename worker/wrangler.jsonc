@@ -22,7 +22,9 @@
   },
   "vars": {
     "ALLOWED_ORIGINS": "https://lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173",
-    "GITHUB_REPO": "webcorgi/lab-digit-ocr",
-    "GITHUB_WORKFLOW": "nightly-retrain.yml"
+    "GCP_PROJECT_ID": "lab-digit-ocr-corg",
+    "GCP_PROJECT_NUMBER": "612684318117",
+    "GCS_ASSETS_BUCKET": "lab-digit-ocr-corg-al-assets",
+    "SELF_WORKER_URL": "https://lab-digit-ocr-al-worker.corg-lab-ocr.workers.dev"
   }
 }

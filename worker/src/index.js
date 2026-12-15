@@ -268,52 +268,223 @@ async function handleMarkTrained(request, env) {
   return jsonResponse(request, env, { ok: true, marked: status === "succeeded" ? keys.length : 0, ...stats });
 }
 
-async function dispatchGitHubRetrain(env, reason) {
+function base64UrlEncode(bytes) {
+  let bin = "";
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function pemToDerBytes(pem) {
+  const b64 = pem
+    .replace(/-----BEGIN [A-Z ]+-----/g, "")
+    .replace(/-----END [A-Z ]+-----/g, "")
+    .replace(/\s+/g, "");
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+
+async function mintGcpAccessToken(saEmail, privateKeyPem) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const enc = new TextEncoder();
+  const headerB64 = base64UrlEncode(enc.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const claimB64 = base64UrlEncode(
+    enc.encode(
+      JSON.stringify({
+        iss: saEmail,
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    )
+  );
+  const signingInput = `${headerB64}.${claimB64}`;
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToDerBytes(privateKeyPem),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(signingInput));
+  const assertion = `${signingInput}.${base64UrlEncode(sig)}`;
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`GCP token exchange failed (HTTP ${res.status}): ${(await res.text()).slice(0, 200)}`);
+  }
+  const data = await res.json();
+  return data.access_token;
+}
+
+function buildCloudBuildPayload(env, opts = {}) {
+  const projectId = env.GCP_PROJECT_ID || "lab-digit-ocr-corg";
+  const projectNum = env.GCP_PROJECT_NUMBER || "612684318117";
+  const bucket = env.GCS_ASSETS_BUCKET || "lab-digit-ocr-corg-al-assets";
+  const workerUrl = env.SELF_WORKER_URL || "https://lab-digit-ocr-al-worker.corg-lab-ocr.workers.dev";
+  const saEmail = env.GCP_SA_EMAIL || `lab-ocr-deployer@${projectId}.iam.gserviceaccount.com`;
+  const skipDeploy = opts.skipDeploy ? "true" : "false";
+  const forceFlag = opts.force ? "--force" : "";
+
+  const trainScript = [
+    "set -euo pipefail",
+    "pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu torchvision==0.20.1+cpu",
+    "pip install --no-cache-dir timm 'pytorch-lightning>=2.2,<2.6' nltk einops pyyaml tqdm onnx onnxruntime pillow numpy pytest httpx fastapi uvicorn openpyxl pydantic python-multipart",
+    `python -u /workspace/training/nightly_retrain_pipeline.py --worker-url "${workerUrl}" --replay-tar /workspace/replay_pack.tar.gz --base-ckpt /workspace/base_parseq.pt --out-ckpt /workspace/updated_parseq.pt --export-dir /workspace/backend/models --summary-json /workspace/retrain_summary.json --epochs 2 --lr 3e-5 --freeze-blocks 4 ${forceFlag}`,
+    "cat /workspace/retrain_summary.json",
+    'PASSED=$(python3 -c "import json; print(str(json.load(open(\'/workspace/retrain_summary.json\')).get(\'gate_passed\', False)).lower())")',
+    'if [ "$$PASSED" = "true" ]; then',
+    "  PYTHONPATH=/workspace/backend pytest -v /workspace/backend/tests",
+    "  touch /workspace/.gate_passed",
+    "fi",
+  ].join("\n");
+
+  const dockerScript = [
+    "set -euo pipefail",
+    `if [ ! -f /workspace/.gate_passed ] || [ "${skipDeploy}" = "true" ]; then echo "Skipping Docker build/push (gate_passed=$(test -f /workspace/.gate_passed && echo yes || echo no), skip_deploy=${skipDeploy})"; exit 0; fi`,
+    `IMAGE="asia-east1-docker.pkg.dev/${projectId}/lab-digit-ocr/lab-digit-ocr-api:latest"`,
+    'docker build -t "$$IMAGE" /workspace/backend',
+    'SIZE_MB=$(( $(docker image inspect "$$IMAGE" --format "{{.Size}}") / 1048576 ))',
+    'echo "Built Docker image size: $${SIZE_MB} MB (Constraint: < 500 MB)"',
+    'if [ "$$SIZE_MB" -ge 500 ]; then echo "ERROR: exceeds 500 MB free-tier limit"; exit 1; fi',
+    'docker push "$$IMAGE"',
+  ].join("\n");
+
+  const deployScript = [
+    "set -euo pipefail",
+    `if [ ! -f /workspace/.gate_passed ] || [ "${skipDeploy}" = "true" ]; then echo "Skipping Cloud Run deploy (skip_deploy=${skipDeploy})"; exit 0; fi`,
+    `IMAGE="asia-east1-docker.pkg.dev/${projectId}/lab-digit-ocr/lab-digit-ocr-api:latest"`,
+    `gcloud run deploy lab-digit-ocr-api --project="${projectId}" --region="asia-east1" --image="$$IMAGE" --platform=managed --allow-unauthenticated --min-instances=0 --max-instances=3 --cpu=1 --memory=1Gi --cpu-boost --concurrency=2 --timeout=180 --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173"`,
+    `DIGESTS=$(gcloud artifacts docker images list "asia-east1-docker.pkg.dev/${projectId}/lab-digit-ocr/lab-digit-ocr-api" --include-tags --filter="-tags:latest" --format="value(version)")`,
+    'for D in $$DIGESTS; do echo "Purging old untagged digest: $$D"; gcloud artifacts docker images delete "asia-east1-docker.pkg.dev/' + projectId + '/lab-digit-ocr/lab-digit-ocr-api@$${D}" --quiet || true; done',
+    `gcloud storage cp /workspace/updated_parseq.pt "gs://${bucket}/base_parseq.pt" --quiet`,
+    "tar --exclude='__pycache__' --exclude='.pytest_cache' --exclude='*.pyc' -czf /workspace/workspace_bundle_new.tar.gz -C /workspace backend training",
+    `gcloud storage cp /workspace/workspace_bundle_new.tar.gz "gs://${bucket}/workspace_bundle.tar.gz" --quiet`,
+    `python3 -c "import json, os, urllib.request; s=json.load(open('/workspace/retrain_summary.json')); req=urllib.request.Request('${workerUrl}/api/mark-trained', data=json.dumps({'sample_keys':s.get('pending_keys',[]),'pending_count':s.get('pending_count',0),'status':'succeeded','details':s.get('details','')}).encode(), method='POST', headers={'Authorization':'Bearer '+os.environ['AL_ADMIN_SECRET'],'User-Agent':'lab-digit-ocr-retrainer/1.0','Content-Type':'application/json'}); print(urllib.request.urlopen(req, timeout=30).read().decode())"`,
+  ].join("\n");
+
+  return {
+    serviceAccount: `projects/${projectId}/serviceAccounts/${saEmail}`,
+    options: { logging: "CLOUD_LOGGING_ONLY" },
+    timeout: "2100s",
+    availableSecrets: {
+      secretManager: [
+        {
+          versionName: `projects/${projectNum}/secrets/al-admin-secret/versions/latest`,
+          env: "AL_ADMIN_SECRET",
+        },
+      ],
+    },
+    steps: [
+      {
+        id: "fetch-assets",
+        name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim",
+        entrypoint: "bash",
+        args: [
+          "-c",
+          `set -euo pipefail; gcloud storage cp "gs://${bucket}/workspace_bundle.tar.gz" "gs://${bucket}/replay_pack.tar.gz" "gs://${bucket}/base_parseq.pt" /workspace/ --quiet; tar -xzf /workspace/workspace_bundle.tar.gz -C /workspace/`,
+        ],
+      },
+      {
+        id: "finetune-and-test",
+        name: "python:3.11-slim",
+        entrypoint: "bash",
+        args: ["-c", trainScript],
+        secretEnv: ["AL_ADMIN_SECRET"],
+      },
+      {
+        id: "build-and-push",
+        name: "gcr.io/cloud-builders/docker",
+        entrypoint: "bash",
+        args: ["-c", dockerScript],
+      },
+      {
+        id: "deploy-and-purge",
+        name: "gcr.io/google.com/cloudsdktool/cloud-sdk:slim",
+        entrypoint: "bash",
+        args: ["-c", deployScript],
+        secretEnv: ["AL_ADMIN_SECRET"],
+      },
+    ],
+  };
+}
+
+async function dispatchNightlyRetrain(env, reason, opts = {}) {
   const stats = await getStats(env);
-  if (stats.pending_count < 1) {
+  if (stats.pending_count < 1 && !opts.force) {
     console.log(JSON.stringify({ event: "cron_skipped_no_pending", reason }));
     return { dispatched: false, reason: "no_pending_samples", stats };
   }
 
-  const ghToken = String(env.GITHUB_DISPATCH_TOKEN || "");
-  if (!ghToken) {
-    // GitHub Actions own daily cron checks /api/stats when no PAT is stored in Cloudflare
-    console.log(
-      JSON.stringify({
-        event: "cron_pending_ready_for_gha",
-        reason,
-        pending_count: stats.pending_count,
-      })
-    );
-    return { dispatched: false, reason: "gha_self_polling_mode", stats };
+  // Enforce 20-hour cooldown on automatic cron runs (never spam Cloud Build!)
+  if (!opts.bypassCooldown && stats.last_run?.triggered_at) {
+    const ageMs = Date.now() - Date.parse(stats.last_run.triggered_at);
+    if (Number.isFinite(ageMs) && ageMs < 20 * 3600 * 1000 && stats.last_run.status === "dispatched") {
+      console.log(JSON.stringify({ event: "cron_skipped_cooldown", reason, age_ms: ageMs }));
+      return { dispatched: false, reason: "cooldown_active", stats };
+    }
   }
 
-  const repo = env.GITHUB_REPO || "webcorgi/lab-digit-ocr";
-  const wf = env.GITHUB_WORKFLOW || "nightly-retrain.yml";
-  const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
+  const saEmail = String(env.GCP_SA_EMAIL || "");
+  const saKey = String(env.GCP_SA_PRIVATE_KEY || "");
+  if (!saEmail || !saKey) {
+    console.error(JSON.stringify({ event: "gcp_sa_missing", reason }));
+    return { dispatched: false, reason: "gcp_sa_not_configured", stats };
+  }
+
+  const projectId = env.GCP_PROJECT_ID || "lab-digit-ocr-corg";
+  const token = await mintGcpAccessToken(saEmail, saKey);
+  const buildSpec = buildCloudBuildPayload(env, opts);
+
+  const res = await fetch(`https://cloudbuild.googleapis.com/v1/projects/${projectId}/builds`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${ghToken}`,
-      Accept: "application/vnd.github+json",
-      "User-Agent": "lab-digit-ocr-al-worker",
+      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ ref: "main", inputs: { trigger_source: reason } }),
+    body: JSON.stringify(buildSpec),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    console.error(JSON.stringify({ event: "gh_dispatch_failed", status: res.status, errText: errText.slice(0, 300) }));
-    return { dispatched: false, reason: `gh_http_${res.status}`, stats };
+    console.error(
+      JSON.stringify({ event: "cloudbuild_dispatch_failed", status: res.status, errText: errText.slice(0, 300) })
+    );
+    return { dispatched: false, reason: `cloudbuild_http_${res.status}`, detail: errText.slice(0, 300), stats };
   }
 
-  await env.DB.prepare(
-    `INSERT INTO training_runs (triggered_at, pending_count, status, details) VALUES (?, ?, 'dispatched', ?)`
-  )
-    .bind(new Date().toISOString(), stats.pending_count, `Triggered via ${reason}`)
-    .run();
+  const op = await res.json();
+  const buildId = op?.metadata?.build?.id || op?.name || "unknown";
 
-  return { dispatched: true, reason, stats };
+  if (!opts.skipDeploy) {
+    await env.DB.prepare(
+      `INSERT INTO training_runs (triggered_at, pending_count, status, details) VALUES (?, ?, 'dispatched', ?)`
+    )
+      .bind(new Date().toISOString(), stats.pending_count, `Cloud Build ${buildId} (${reason})`)
+      .run();
+  }
+
+  console.log(
+    JSON.stringify({
+      event: "cloudbuild_dispatched",
+      build_id: buildId,
+      reason,
+      pending_count: stats.pending_count,
+      skip_deploy: Boolean(opts.skipDeploy),
+    })
+  );
+
+  return { dispatched: true, build_id: buildId, reason, stats };
 }
 
 export default {
@@ -344,7 +515,21 @@ export default {
         if (!(await verifyAdminBearer(request, env))) {
           return jsonResponse(request, env, { error: "unauthorized" }, 401);
         }
-        return jsonResponse(request, env, await dispatchGitHubRetrain(env, "manual_api"));
+        let body = {};
+        try {
+          body = await request.json();
+        } catch {
+          // optional JSON body
+        }
+        return jsonResponse(
+          request,
+          env,
+          await dispatchNightlyRetrain(env, "manual_api", {
+            force: Boolean(body?.force),
+            skipDeploy: Boolean(body?.skip_deploy),
+            bypassCooldown: true,
+          })
+        );
       }
       return jsonResponse(request, env, { error: "not_found" }, 404);
     } catch (err) {
@@ -354,6 +539,6 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(dispatchGitHubRetrain(env, `cron_${controller.cron}`));
+    ctx.waitUntil(dispatchNightlyRetrain(env, `cron_${controller.cron}`));
   },
 };
