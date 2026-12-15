@@ -7,13 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       force_train:
-        description: "신규 수정이 0건이어도 강제 검증 실행"
-        type: boolean
-        default: false
+        description: "Force run even when pending_count is 0"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
       skip_deploy:
-        description: "학습·검증만 테스트하고 Cloud Run 배포 생략 (드라이런)"
-        type: boolean
-        default: false
+        description: "Dry run without Cloud Run deploy"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 concurrency:
   group: lab-digit-ocr-nightly-retrain
@@ -34,7 +42,7 @@ jobs:
         id: check
         env:
           AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
-          FORCE_TRAIN: ${{ inputs.force_train || false }}
+          FORCE_TRAIN: ${{ github.event.inputs.force_train }}
         run: |
           RESP=$(curl -fsSL -A "lab-digit-ocr-retrainer/1.0" "${AL_WORKER_URL}/api/stats")
           echo "D1 Stats: $RESP"
@@ -63,13 +71,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
-      - name: Cache torch.hub (baudm/parseq)
+      - name: Cache pip & torch.hub (baudm/parseq)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/torch
-          key: parseq-torch-hub-v1
+          path: |
+            ~/.cache/pip
+            ~/.cache/torch
+          key: parseq-deps-v1-${{ hashFiles('backend/requirements.txt') }}
+          restore-keys: |
+            parseq-deps-v1-
 
       - name: Install CPU-only PyTorch, ONNX & Backend Test Deps
         run: |
@@ -91,8 +102,12 @@ jobs:
         env:
           AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
           AL_ADMIN_SECRET: ${{ secrets.AL_ADMIN_SECRET }}
-          FORCE_FLAG: ${{ inputs.force_train == true && '--force' || '' }}
+          FORCE_TRAIN: ${{ github.event.inputs.force_train }}
         run: |
+          EXTRA=""
+          if [ "$FORCE_TRAIN" = "true" ]; then
+            EXTRA="--force"
+          fi
           python -u training/nightly_retrain_pipeline.py \
             --worker-url "$AL_WORKER_URL" \
             --replay-tar /tmp/release_assets/replay_pack.tar.gz \
@@ -100,7 +115,7 @@ jobs:
             --out-ckpt /tmp/updated_parseq.pt \
             --export-dir backend/models \
             --summary-json /tmp/retrain_summary.json \
-            --epochs 2 --lr 3e-5 --freeze-blocks 4 $FORCE_FLAG
+            --epochs 2 --lr 3e-5 --freeze-blocks 4 $EXTRA
           cat /tmp/retrain_summary.json
           PASSED=$(python3 -c "import json; print(str(json.load(open('/tmp/retrain_summary.json')).get('gate_passed', False)).lower())")
           echo "gate_passed=$PASSED" >> "$GITHUB_OUTPUT"
@@ -111,17 +126,17 @@ jobs:
           PYTHONPATH=backend pytest -v backend/tests
 
       - name: Authenticate to Google Cloud
-        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        if: steps.train.outputs.gate_passed == 'true' && github.event.inputs.skip_deploy != 'true'
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
       - name: Set up Cloud SDK
-        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        if: steps.train.outputs.gate_passed == 'true' && github.event.inputs.skip_deploy != 'true'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Build Slim Docker (< 0.5 GB), Push, Deploy Cloud Run & Purge Old Digests
-        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        if: steps.train.outputs.gate_passed == 'true' && github.event.inputs.skip_deploy != 'true'
         run: |
           PROJECT_ID="lab-digit-ocr-corg"
           REGION="asia-east1"
@@ -166,7 +181,7 @@ jobs:
           done
 
       - name: Update Base Checkpoint Release, Commit Model & Mark D1 Samples Trained
-        if: steps.train.outputs.gate_passed == 'true' && inputs.skip_deploy != true
+        if: steps.train.outputs.gate_passed == 'true' && github.event.inputs.skip_deploy != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
