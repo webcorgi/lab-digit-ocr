@@ -636,6 +636,13 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
   }
   state.toast = rejected > 0 ? { type: "err", text: `지원 형식/용량 초과 파일 ${rejected}장은 제외되었습니다.` } : null;
   render();
+  if (wasEmpty && !isTutorialDismissed() && !tutorial.isOpen()) {
+    window.setTimeout(() => {
+      if (state.authenticated && state.items.length > 0 && !isTutorialDismissed() && !tutorial.isOpen()) {
+        openTutorial(0);
+      }
+    }, 260);
+  }
   await processQueue();
 }
 
@@ -2191,9 +2198,6 @@ function bindLoginEvents(): void {
       render();
       void refreshHealth();
       void refreshActiveLearningStats();
-      if (!isTutorialDismissed()) {
-        window.setTimeout(() => openTutorial(0), 260);
-      }
     } catch (err) {
       state.loginLoading = false;
       state.loginError = err instanceof Error ? err.message : "비밀번호가 올바르지 않습니다.";
@@ -2244,8 +2248,5 @@ if (state.authenticated) {
     }
     void refreshHealth();
     void refreshActiveLearningStats();
-    if (!isTutorialDismissed()) {
-      window.setTimeout(() => openTutorial(0), 300);
-    }
   });
 }

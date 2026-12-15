@@ -2115,12 +2115,12 @@ body.is-resizing-v * {
   height: 44px;
   border: none;
   border-radius: 13px;
-  background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+  background: linear-gradient(135deg, #f43f5e 0%, #ef4444 52%, #dc2626 100%);
   color: #ffffff;
   font-size: 0.94rem;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 6px 14px rgba(22, 163, 74, 0.28);
+  box-shadow: 0 6px 14px rgba(220, 38, 38, 0.3);
   transition: transform 0.12s ease, filter 0.15s ease;
 }
 
@@ -2176,5 +2176,5 @@ body.is-resizing-v * {
 
 .tut-dot.is-active {
   width: 24px;
-  background: #22c55e;
+  background: linear-gradient(90deg, #f43f5e 0%, #dc2626 100%);
 }
