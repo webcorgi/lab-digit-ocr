@@ -1,6 +1,7 @@
 /**
  * Game-style interactive onboarding tutorial with spotlight cutout,
- * original floating Lab-Scan Bot mascot, and speech-bubble card.
+ * pure HTML/CSS cute Apple mascot whose eyes follow the mouse cursor,
+ * and a centered speech-bubble card.
  */
 
 const TUTORIAL_DISMISSED_KEY = "lab_ocr_tutorial_dismissed_v1";
@@ -54,12 +55,12 @@ const TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: "save-learning",
     title: "5. 수정 후 학습 저장 → 새벽 3시 AI 성장!",
-    body: "엑셀을 안 받아도 학습돼요! 숫자를 고치면 <strong>10초 뒤 자동 저장</strong>되며, 바로 끝내려면 아래 파란색 <strong>지금 저장</strong> 버튼을 눌러주세요. 1건이라도 쌓인 날엔 <strong>매일 새벽 3시</strong>에 AI가 스스로 재학습해요!",
+    body: "엑셀을 안 받아도 학습돼요! 숫자를 고치면 <strong>3초 뒤 자동 저장</strong>되며, 바로 끝내려면 아래 파란색 <strong>지금 저장</strong> 버튼을 눌러주세요. 1건이라도 쌓인 날엔 <strong>매일 새벽 3시</strong>에 AI가 스스로 재학습해요!",
     badgeHtml: `
       <div class="tut-mini-flow">
         <span class="tut-chip tut-chip-edit">수정 · ✓ 맞음</span>
         <span class="tut-arrow">→</span>
-        <span class="tut-chip tut-chip-ai">지금 저장 (또는 10초 자동)</span>
+        <span class="tut-chip tut-chip-ai">지금 저장 (또는 3초 자동)</span>
         <span class="tut-arrow">→</span>
         <span class="tut-chip tut-chip-ok">새벽 3시 AI 반영</span>
       </div>
@@ -76,57 +77,65 @@ const TUTORIAL_STEPS: TutorialStep[] = [
   },
 ];
 
-/** Original floating Lab-Scan Bot character inside a glossy translucent sky-cobalt orb */
-const MASCOT_SVG = `
-<svg viewBox="0 0 96 96" class="tut-mascot-svg" aria-hidden="true">
-  <defs>
-    <radialGradient id="tutOrbBg" cx="35%" cy="28%" r="72%">
-      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.96"/>
-      <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.78"/>
-      <stop offset="100%" stop-color="#1d4ed8" stop-opacity="0.88"/>
-    </radialGradient>
-    <linearGradient id="tutVisor" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#1e3a8a"/>
-    </linearGradient>
-    <linearGradient id="tutAntenna" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
-  </defs>
-  <!-- Outer glossy orb -->
-  <circle cx="48" cy="48" r="44" fill="url(#tutOrbBg)" stroke="rgba(255,255,255,0.65)" stroke-width="2"/>
-  <ellipse cx="34" cy="24" rx="16" ry="8" fill="rgba(255,255,255,0.34)" transform="rotate(-18 34 24)"/>
-  <!-- Tiny sparkle grid badge -->
-  <g opacity="0.85" stroke="#ffffff" stroke-width="1.3" fill="none">
-    <rect x="65" y="17" width="11" height="11" rx="2.5"/>
-    <line x1="65" y1="22.5" x2="76" y2="22.5"/>
-    <line x1="70.5" y1="17" x2="70.5" y2="28"/>
-  </g>
-  <!-- Antenna with glowing emerald tip -->
-  <line x1="48" y1="26" x2="48" y2="16" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
-  <circle cx="48" cy="14" r="4.2" fill="url(#tutAntenna)" stroke="#ffffff" stroke-width="1.4"/>
-  <!-- Cute rounded bot head -->
-  <rect x="23" y="27" width="50" height="40" rx="16" fill="#ffffff" opacity="0.96"/>
-  <!-- Side ear caps -->
-  <rect x="18" y="40" width="6" height="14" rx="3" fill="#bae6fd"/>
-  <rect x="72" y="40" width="6" height="14" rx="3" fill="#bae6fd"/>
-  <!-- Digital scanner visor -->
-  <rect x="29" y="34" width="38" height="24" rx="10" fill="url(#tutVisor)"/>
-  <!-- Glowing animated eyes -->
-  <g class="tut-bot-eyes">
-    <circle cx="40" cy="45" r="3.8" fill="#38bdf8"/>
-    <circle cx="56" cy="45" r="3.8" fill="#38bdf8"/>
-    <circle cx="41.2" cy="43.8" r="1.3" fill="#ffffff"/>
-    <circle cx="57.2" cy="43.8" r="1.3" fill="#ffffff"/>
-  </g>
-  <!-- Friendly smile -->
-  <path d="M43 52 Q48 56 53 52" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
-  <!-- Little rosy cheeks -->
-  <circle cx="33.5" cy="50.5" r="2.2" fill="#f472b6" opacity="0.55"/>
-  <circle cx="62.5" cy="50.5" r="2.2" fill="#f472b6" opacity="0.55"/>
-</svg>
+/** Pure HTML + CSS cute Apple mascot with mouse-tracking pupils */
+const APPLE_MASCOT_HTML = `
+  <div class="apple-mascot" aria-hidden="true">
+    <div class="apple-aura"></div>
+    <div class="apple-stem"></div>
+    <div class="apple-leaf"></div>
+    <div class="apple-body">
+      <div class="apple-lobe apple-lobe-l"></div>
+      <div class="apple-lobe apple-lobe-r"></div>
+      <div class="apple-shine"></div>
+      <div class="apple-face">
+        <div class="apple-eyes">
+          <div class="apple-eye" data-apple-eye>
+            <div class="apple-pupil" data-apple-pupil></div>
+          </div>
+          <div class="apple-eye" data-apple-eye>
+            <div class="apple-pupil" data-apple-pupil></div>
+          </div>
+        </div>
+        <div class="apple-cheek apple-cheek-l"></div>
+        <div class="apple-cheek apple-cheek-r"></div>
+        <div class="apple-mouth"></div>
+      </div>
+    </div>
+  </div>
 `;
+
+let lastPointerPos: { x: number; y: number } | null = null;
+
+export function updateAppleEyesToPointer(clientX: number, clientY: number): void {
+  const eyes = document.querySelectorAll<HTMLElement>("[data-apple-eye]");
+  eyes.forEach((eye) => {
+    const pupil = eye.querySelector<HTMLElement>("[data-apple-pupil]");
+    if (!pupil) return;
+    const rect = eye.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    const localEyeWidth = eye.offsetWidth || rect.width;
+    const maxOffset = Math.max(2.5, localEyeWidth * 0.23);
+    const ratio = dist > 0.001 ? Math.min(maxOffset, dist / 22) / dist : 0;
+    const tx = dx * ratio;
+    const ty = dy * ratio;
+    pupil.style.transform = `translate(calc(-50% + ${tx.toFixed(2)}px), calc(-50% + ${ty.toFixed(2)}px))`;
+  });
+}
+
+// Keep apple mascot eyes responsive everywhere (both login badge and tutorial)
+window.addEventListener(
+  "pointermove",
+  (e) => {
+    lastPointerPos = { x: e.clientX, y: e.clientY };
+    updateAppleEyesToPointer(e.clientX, e.clientY);
+  },
+  { passive: true }
+);
 
 export function isTutorialDismissed(): boolean {
   try {
@@ -259,7 +268,7 @@ class OnboardingTutorial {
         <span class="tut-corner tut-c-br"></span>
       </div>
       <div class="tut-stage" id="tut-stage">
-        <div class="tut-mascot-wrap">${MASCOT_SVG}</div>
+        <div class="tut-mascot-wrap">${APPLE_MASCOT_HTML}</div>
         <div class="tut-bubble">
           <div class="tut-bubble-arrow" aria-hidden="true"></div>
           <div class="tut-title-row">
@@ -297,8 +306,12 @@ class OnboardingTutorial {
       });
     });
 
-    // Wait a frame after ensurePanelOpen CSS transitions start so geometry is accurate
-    requestAnimationFrame(() => this.positionSpotlight());
+    requestAnimationFrame(() => {
+      this.positionSpotlight();
+      if (lastPointerPos) {
+        updateAppleEyesToPointer(lastPointerPos.x, lastPointerPos.y);
+      }
+    });
     window.setTimeout(() => {
       if (this.active) this.positionSpotlight();
     }, 190);
@@ -308,8 +321,7 @@ class OnboardingTutorial {
     if (!this.rootEl) return;
     const step = TUTORIAL_STEPS[this.stepIdx];
     const spot = this.rootEl.querySelector<HTMLElement>("#tut-spotlight");
-    const stage = this.rootEl.querySelector<HTMLElement>("#tut-stage");
-    if (!spot || !stage) return;
+    if (!spot) return;
 
     const target = this.findTargetElement(step);
     const vw = window.innerWidth;
@@ -328,32 +340,8 @@ class OnboardingTutorial {
       spot.style.top = `${top}px`;
       spot.style.width = `${width}px`;
       spot.style.height = `${height}px`;
-
-      // Smartly place the mascot+bubble so it doesn't cover the highlighted target when possible
-      const cardW = Math.min(392, vw - 24);
-      const cardH = stage.offsetHeight || 335;
-      let cx = vw / 2;
-      let cy = vh / 2;
-
-      // If target is near top (e.g. header), place stage nicely below center
-      if (r.bottom < vh * 0.25) {
-        cy = Math.max(r.bottom + 24 + cardH / 2, vh * 0.52);
-        cx = Math.max(cardW / 2 + 12, Math.min(vw - cardW / 2 - 12, r.left + r.width / 2));
-      } else if (r.right < vw * 0.34 && vw >= 720) {
-        // Left sidebar target -> float card comfortably to the right of sidebar
-        cx = Math.min(vw - cardW / 2 - 20, Math.max(r.right + 28 + cardW / 2, vw * 0.55));
-        cy = vh * 0.5;
-      } else {
-        cx = vw / 2;
-        cy = vh * 0.52;
-      }
-      cy = Math.max(cardH / 2 + 16, Math.min(vh - cardH / 2 - 16, cy));
-      stage.style.left = `${cx}px`;
-      stage.style.top = `${cy}px`;
     } else {
       spot.style.display = "none";
-      stage.style.left = `${vw / 2}px`;
-      stage.style.top = `${vh / 2}px`;
     }
   }
 }

@@ -400,7 +400,7 @@ function buildSampleFile(spec: SampleSheetSpec): Promise<File> {
 
 let autoSyncTimer: number | null = null;
 const syncedFingerprints = new Map<string, string>();
-const AUTO_SYNC_DEBOUNCE_MS = 10_000;
+const AUTO_SYNC_DEBOUNCE_MS = 3_000;
 
 function cellSyncFingerprint(c: CellResult): string {
   return `${c.text.trim()}|${c.edited ? 1 : 0}|${c.confirmed ? 1 : 0}`;
@@ -431,7 +431,7 @@ function updateAutoSyncIndicator(): void {
       stEl.textContent = "자동 저장 중...";
       stEl.className = "al-sync-pill is-syncing";
     } else if (dirtyN > 0) {
-      stEl.textContent = `미전송 ${dirtyN}건 · 10초 뒤 자동저장`;
+      stEl.textContent = `미전송 ${dirtyN}건 · 3초 뒤 자동저장`;
       stEl.className = "al-sync-pill is-queued";
     } else if (state.alSyncStatus === "error") {
       stEl.textContent = "저장 재시도 대기";
@@ -1209,7 +1209,7 @@ function renderLeftSidebar(active: BatchItem | null): string {
     state.alSyncStatus === "syncing"
       ? "자동 저장 중..."
       : dirtyN > 0
-        ? `미전송 ${dirtyN}건 · 10초 뒤 자동저장`
+        ? `미전송 ${dirtyN}건 · 3초 뒤 자동저장`
         : state.alSyncStatus === "error"
           ? "저장 재시도 대기"
           : "✓ 자동 누적 활성";
@@ -1697,21 +1697,24 @@ function renderLoginGate(): string {
       <div class="auth-card">
         <div class="auth-head">
           <div class="auth-bot-badge" aria-hidden="true">
-            <svg width="34" height="34" viewBox="0 0 96 96">
-              <defs>
-                <radialGradient id="authOrb" cx="35%" cy="28%" r="72%">
-                  <stop offset="0%" stop-color="#e0f2fe"/>
-                  <stop offset="55%" stop-color="#38bdf8"/>
-                  <stop offset="100%" stop-color="#1d4ed8"/>
-                </radialGradient>
-              </defs>
-              <circle cx="48" cy="48" r="44" fill="url(#authOrb)"/>
-              <rect x="23" y="28" width="50" height="38" rx="15" fill="#ffffff"/>
-              <rect x="29" y="35" width="38" height="23" rx="9" fill="#0f172a"/>
-              <circle cx="40" cy="46" r="3.6" fill="#38bdf8"/>
-              <circle cx="56" cy="46" r="3.6" fill="#38bdf8"/>
-              <path d="M43 52 Q48 56 53 52" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
-            </svg>
+            <div class="apple-mascot apple-mascot-sm">
+              <div class="apple-stem"></div>
+              <div class="apple-leaf"></div>
+              <div class="apple-body">
+                <div class="apple-lobe apple-lobe-l"></div>
+                <div class="apple-lobe apple-lobe-r"></div>
+                <div class="apple-shine"></div>
+                <div class="apple-face">
+                  <div class="apple-eyes">
+                    <div class="apple-eye" data-apple-eye><div class="apple-pupil" data-apple-pupil></div></div>
+                    <div class="apple-eye" data-apple-eye><div class="apple-pupil" data-apple-pupil></div></div>
+                  </div>
+                  <div class="apple-cheek apple-cheek-l"></div>
+                  <div class="apple-cheek apple-cheek-r"></div>
+                  <div class="apple-mouth"></div>
+                </div>
+              </div>
+            </div>
           </div>
           <div>
             <h1 class="auth-title">실험지 표 → 엑셀</h1>
