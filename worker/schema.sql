@@ -24,3 +24,9 @@ CREATE TABLE IF NOT EXISTS training_runs (
   status TEXT NOT NULL,
   details TEXT
 );
+
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  ip_hash TEXT PRIMARY KEY,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL
+);

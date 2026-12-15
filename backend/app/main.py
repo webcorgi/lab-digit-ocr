@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from PIL import UnidentifiedImageError
+from pydantic import BaseModel, Field
 
 from app.active_learning import ActiveLearningStore
+from app.auth import (
+    SlidingWindowRateLimiter,
+    issue_session_token,
+    verify_passcode,
+    verify_session_token,
+)
 from app.charset import ALLOWED_CHARS
 from app.config import Settings, get_settings
 from app.excel_exporter import build_batch_excel_bytes, build_excel_bytes
@@ -29,6 +37,19 @@ from app.schemas import (
 )
 
 
+class LoginRequest(BaseModel):
+    passcode: str = Field(..., min_length=1, max_length=64)
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else "unknown"
+
+
 def _split_cors_origins(origins: list[str]) -> tuple[list[str], str | None]:
     exact: list[str] = []
     regex_parts: list[str] = []
@@ -44,14 +65,18 @@ def _split_cors_origins(origins: list[str]) -> tuple[list[str], str | None]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    is_prod = cfg.app_env == "production"
     app = FastAPI(
         title=cfg.app_name,
-        version="2.0.0",
+        version="2.1.0",
         description=(
             "Ultra-lightweight CPU-only ONNX lab datasheet OCR API "
             "(Auto-Orientation + Adaptive Merged Table + Hybrid Korean PP-OCRv5 & PARSeq-Tiny) "
             "with multi-sheet Excel (.xlsx) export and Active Learning feedback."
         ),
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
 
     exact_origins, origin_regex = _split_cors_origins(cfg.allowed_origins)
@@ -61,9 +86,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origin_regex=origin_regex,
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=["Authorization", "Content-Type"],
         expose_headers=["Content-Disposition"],
     )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     engine = LabDigitOCREngine(
         model_dir=cfg.model_dir,
@@ -75,10 +110,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         retrain_min=cfg.retrain_min_samples,
         retrain_target=cfg.retrain_target_samples,
     )
+    login_limiter = SlidingWindowRateLimiter(max_events=15, window_seconds=600)
+    recognize_limiter = SlidingWindowRateLimiter(max_events=40, window_seconds=60)
 
     app.state.settings = cfg
     app.state.engine = engine
     app.state.al_store = al_store
+
+    def require_session(request: Request) -> None:
+        if not cfg.app_session_secret:
+            return
+        auth = request.headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+        token = auth[7:].strip()
+        if verify_session_token(token, cfg.app_session_secret) is None:
+            raise HTTPException(status_code=401, detail="세션이 만료되었거나 올바르지 않습니다. 다시 로그인해 주세요.")
+
+    def check_recognize_rate_limit(request: Request) -> None:
+        ip = _client_ip(request)
+        limited, retry = recognize_limiter.is_limited(ip)
+        if limited:
+            raise HTTPException(
+                status_code=429,
+                detail=f"요청이 너무 많습니다. {retry}초 후 다시 시도해 주세요.",
+                headers={"Retry-After": str(retry)},
+            )
+        recognize_limiter.record(ip)
 
     async def _read_validated_image(upload: UploadFile):
         raw = await upload.read(cfg.max_upload_bytes + 1)
@@ -115,7 +173,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             retrain_recommended=al_count >= cfg.retrain_min_samples,
         )
 
-    @app.post("/api/v1/recognize", response_model=RecognitionResponse)
+    @app.post("/api/v1/auth/login")
+    def auth_login(payload: LoginRequest, request: Request) -> dict:
+        if not cfg.app_session_secret or not cfg.app_access_passcode:
+            raise HTTPException(status_code=503, detail="인증 설정이 활성화되지 않았습니다.")
+        ip = _client_ip(request)
+        limited, retry = login_limiter.is_limited(ip)
+        if limited:
+            raise HTTPException(
+                status_code=429,
+                detail=f"로그인 시도가 너무 많습니다. {retry}초 후 다시 시도해 주세요.",
+                headers={"Retry-After": str(retry)},
+            )
+        if not verify_passcode(payload.passcode, cfg.app_access_passcode):
+            login_limiter.record(ip)
+            raise HTTPException(status_code=401, detail="비밀번호가 올바르지 않습니다.")
+        login_limiter.clear(ip)
+        token, exp = issue_session_token(cfg.app_session_secret)
+        return {
+            "ok": True,
+            "token": token,
+            "expires_at": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat(),
+        }
+
+    @app.get("/api/v1/auth/verify")
+    def auth_verify(request: Request) -> dict:
+        require_session(request)
+        return {"authenticated": True}
+
+    @app.post("/api/v1/recognize", response_model=RecognitionResponse, dependencies=[Depends(require_session), Depends(check_recognize_rate_limit)])
     async def recognize(
         file: UploadFile = File(...),
         mode: RecognizeMode = Form("table"),
@@ -136,7 +222,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ModelNotReadyError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.post("/api/v1/export-xlsx")
+    @app.post("/api/v1/export-xlsx", dependencies=[Depends(require_session)])
     def export_xlsx(payload: ExcelExportRequest) -> Response:
         xlsx_bytes = build_excel_bytes(payload)
         safe_name = re.sub(r"[^a-zA-Z0-9가-힣._-]", "_", payload.filename.strip()) or "lab_digits.xlsx"
@@ -151,7 +237,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
-    @app.post("/api/v1/export-xlsx-batch")
+    @app.post("/api/v1/export-xlsx-batch", dependencies=[Depends(require_session)])
     def export_xlsx_batch(payload: ExcelBatchExportRequest) -> Response:
         xlsx_bytes = build_batch_excel_bytes(payload)
         safe_name = re.sub(r"[^a-zA-Z0-9가-힣._-]", "_", payload.filename.strip()) or "lab_digits_batch.xlsx"
@@ -166,7 +252,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
-    @app.post("/api/v1/recognize-to-xlsx")
+    @app.post("/api/v1/recognize-to-xlsx", dependencies=[Depends(require_session), Depends(check_recognize_rate_limit)])
     async def recognize_to_xlsx(
         file: UploadFile = File(...),
         mode: RecognizeMode = Query("table"),
@@ -217,11 +303,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Content-Disposition": 'attachment; filename="lab_handwriting_result.xlsx"'},
         )
 
-    @app.post("/api/v1/feedback", response_model=FeedbackBatchResponse)
+    @app.post("/api/v1/feedback", response_model=FeedbackBatchResponse, dependencies=[Depends(require_session)])
     def submit_feedback(payload: FeedbackBatchRequest) -> FeedbackBatchResponse:
         return al_store.save_batch(payload)
 
-    @app.get("/api/v1/feedback/export", response_class=PlainTextResponse)
+    @app.get("/api/v1/feedback/export", response_class=PlainTextResponse, dependencies=[Depends(require_session)])
     def export_feedback() -> PlainTextResponse:
         content = al_store.read_export_jsonl()
         return PlainTextResponse(

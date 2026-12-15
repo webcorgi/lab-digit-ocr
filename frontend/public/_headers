@@ -1,4 +1,6 @@
 /*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app https://lab-digit-ocr-al-worker.corg-lab-ocr.workers.dev http://127.0.0.1:8088 http://localhost:8088; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin

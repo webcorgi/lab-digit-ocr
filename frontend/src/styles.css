@@ -1478,3 +1478,501 @@ body.is-resizing-v * {
     min-width: 210px;
   }
 }
+
+
+/* Header Tutorial Help Button */
+.btn-help-dot {
+  font-weight: 800;
+  color: var(--primary);
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+.btn-help-dot:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+
+/* ================= Passcode Login Gate ================= */
+.auth-gate-shell {
+  width: 100%;
+  height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(37, 99, 235, 0.08), transparent 45%),
+    radial-gradient(circle at 80% 80%, rgba(16, 185, 129, 0.08), transparent 45%),
+    var(--bg);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 368px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 26px 24px 22px;
+  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.09);
+}
+
+.auth-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.auth-bot-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.auth-title {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.auth-credit {
+  margin-top: 2px;
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.auth-desc {
+  margin: 0 0 16px;
+  font-size: 0.84rem;
+  color: #475569;
+  line-height: 1.45;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.auth-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 56px 0 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 12px;
+  font-size: 0.94rem;
+  color: var(--text);
+  background: var(--surface-subtle);
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.auth-input:focus {
+  border-color: var(--primary);
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+}
+
+.auth-eye-btn {
+  position: absolute;
+  right: 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 6px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.auth-eye-btn:hover {
+  color: var(--text);
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.auth-error {
+  font-size: 0.79rem;
+  font-weight: 600;
+  color: var(--err-text);
+  background: var(--err-bg);
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  padding: 8px 11px;
+}
+
+.auth-submit-btn {
+  height: 44px;
+  border: none;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+  color: #ffffff;
+  font-size: 0.92rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.auth-submit-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.auth-submit-btn:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.auth-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.auth-hint {
+  margin: 14px 0 0;
+  font-size: 0.73rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+/* ================= Game-Style Onboarding Tutorial ================= */
+.tut-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.tut-backdrop-click {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+}
+
+.tut-spotlight {
+  position: fixed;
+  z-index: 2;
+  border-radius: 14px;
+  box-shadow:
+    0 0 0 9999px rgba(15, 23, 42, 0.66),
+    0 0 0 2px rgba(255, 255, 255, 0.9),
+    0 0 26px rgba(56, 189, 248, 0.45);
+  pointer-events: none;
+  transition:
+    left 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    top 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tut-corner {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-color: #ffffff;
+  border-style: solid;
+  border-width: 0;
+  filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.9));
+}
+
+.tut-c-tl {
+  top: -5px;
+  left: -5px;
+  border-top-width: 3px;
+  border-left-width: 3px;
+  border-top-left-radius: 7px;
+}
+
+.tut-c-tr {
+  top: -5px;
+  right: -5px;
+  border-top-width: 3px;
+  border-right-width: 3px;
+  border-top-right-radius: 7px;
+}
+
+.tut-c-bl {
+  bottom: -5px;
+  left: -5px;
+  border-bottom-width: 3px;
+  border-left-width: 3px;
+  border-bottom-left-radius: 7px;
+}
+
+.tut-c-br {
+  bottom: -5px;
+  right: -5px;
+  border-bottom-width: 3px;
+  border-right-width: 3px;
+  border-bottom-right-radius: 7px;
+}
+
+.tut-stage {
+  position: fixed;
+  z-index: 5;
+  transform: translate(-50%, -50%);
+  width: min(392px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transition:
+    left 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    top 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tut-mascot-wrap {
+  width: 90px;
+  height: 90px;
+  margin-bottom: 14px;
+  filter: drop-shadow(0 12px 24px rgba(29, 78, 216, 0.42));
+  animation: tutFloat 2.8s ease-in-out infinite;
+}
+
+.tut-mascot-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.tut-bot-eyes {
+  transform-origin: 48px 45px;
+  animation: tutBlink 4.2s infinite;
+}
+
+@keyframes tutFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes tutBlink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+.tut-bubble {
+  position: relative;
+  width: 100%;
+  background: #ffffff;
+  border-radius: 22px;
+  padding: 22px 22px 16px;
+  box-shadow: 0 22px 50px rgba(15, 23, 42, 0.32);
+  color: var(--text);
+}
+
+.tut-bubble-arrow {
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  width: 20px;
+  height: 20px;
+  background: #ffffff;
+  transform: translateX(-50%) rotate(45deg);
+  border-radius: 4px;
+}
+
+.tut-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+.tut-title-sparkle {
+  color: #16a34a;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.tut-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+}
+
+.tut-body {
+  margin: 0 0 14px;
+  font-size: 0.87rem;
+  line-height: 1.56;
+  color: #334155;
+  word-break: keep-all;
+}
+
+.tut-mini-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 10px;
+  margin: 0 0 14px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.tut-chip {
+  padding: 3px 8px;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+
+.tut-chip-warn {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+
+.tut-chip-edit {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border: 1px solid #93c5fd;
+}
+
+.tut-chip-ok {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+
+.tut-chip-save {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.tut-chip-ai {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.tut-arrow,
+.tut-sep {
+  color: #94a3b8;
+  font-weight: 700;
+}
+
+.tut-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tut-btn-prev {
+  flex: 0 0 88px;
+  height: 44px;
+  border: none;
+  border-radius: 13px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 1.35rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: background 0.14s ease;
+}
+
+.tut-btn-prev:hover:not(:disabled) {
+  background: #e2e8f0;
+}
+
+.tut-btn-prev:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.tut-btn-next {
+  flex: 1;
+  height: 44px;
+  border: none;
+  border-radius: 13px;
+  background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+  color: #ffffff;
+  font-size: 0.94rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 6px 14px rgba(22, 163, 74, 0.28);
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.tut-btn-next:hover {
+  filter: brightness(1.05);
+}
+
+.tut-btn-next:active {
+  transform: scale(0.99);
+}
+
+.tut-links {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12px;
+  padding: 0 2px;
+}
+
+.tut-link {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 0.77rem;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.tut-link:hover {
+  color: #0f172a;
+  text-decoration: underline;
+}
+
+.tut-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.tut-dot {
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 99px;
+  background: #cbd5e1;
+  cursor: pointer;
+  transition: width 0.2s ease, background 0.2s ease;
+}
+
+.tut-dot.is-active {
+  width: 24px;
+  background: #22c55e;
+}

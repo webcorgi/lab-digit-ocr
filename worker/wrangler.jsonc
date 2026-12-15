@@ -21,7 +21,7 @@
     "crons": ["0 18 * * *"]
   },
   "vars": {
-    "ALLOWED_ORIGINS": "https://lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173",
+    "ALLOWED_ORIGINS": "https://lab.corg.app,https://lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173",
     "GCP_PROJECT_ID": "lab-digit-ocr-corg",
     "GCP_PROJECT_NUMBER": "612684318117",
     "GCS_ASSETS_BUCKET": "lab-digit-ocr-corg-al-assets",

@@ -17,6 +17,54 @@ const DEFAULT_AL_WORKER_URL = (
   import.meta.env.VITE_AL_WORKER_URL || "https://lab-digit-ocr-al-worker.corg-lab-ocr.workers.dev"
 ).replace(/\/+$/, "");
 
+const SESSION_TOKEN_KEY = "lab_ocr_session_token_v1";
+
+let authExpiredCallback: (() => void) | null = null;
+
+export function setAuthExpiredHandler(cb: () => void): void {
+  authExpiredCallback = cb;
+}
+
+export function getStoredSessionToken(): string | null {
+  try {
+    const t = localStorage.getItem(SESSION_TOKEN_KEY);
+    return t && t.startsWith("v1.") ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string): void {
+  try {
+    localStorage.setItem(SESSION_TOKEN_KEY, token);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearStoredSessionToken(): void {
+  try {
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getStoredSessionToken();
+  if (token) {
+    return { Authorization: `Bearer ${token}`, ...extra };
+  }
+  return { ...extra };
+}
+
+function handlePossibleAuthExpiry(res: Response): void {
+  if (res.status === 401 && authExpiredCallback) {
+    clearStoredSessionToken();
+    authExpiredCallback();
+  }
+}
+
 export function getDefaultApiBaseUrl(): string {
   return DEFAULT_API_BASE;
 }
@@ -31,12 +79,66 @@ function normalizeBase(url: string): string {
 
 async function parseErrorMessage(res: Response): Promise<string> {
   try {
-    const data = (await res.json()) as { detail?: string };
+    const data = (await res.json()) as { detail?: string; error?: string };
     if (data.detail) return data.detail;
   } catch {
     // ignore non-JSON body
   }
+  if (res.status === 401) return "로그인이 만료되었습니다. 비밀번호를 다시 입력해 주세요.";
+  if (res.status === 429) return "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.";
   return `요청 실패 (HTTP ${res.status})`;
+}
+
+export async function loginWithPasscode(
+  passcode: string,
+  apiBaseUrl?: string
+): Promise<{ token: string; expires_at: string }> {
+  const payload = JSON.stringify({ passcode: passcode.trim() });
+  const isLocalBackend =
+    apiBaseUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(apiBaseUrl.trim());
+  const url = isLocalBackend
+    ? `${normalizeBase(apiBaseUrl)}/api/v1/auth/login`
+    : `${DEFAULT_AL_WORKER_URL}/api/auth/login`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: payload,
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  const data = (await res.json()) as { token: string; expires_at: string };
+  if (!data.token) {
+    throw new Error("인증 토큰을 발급받지 못했습니다.");
+  }
+  setStoredSessionToken(data.token);
+  return data;
+}
+
+export async function verifyStoredSession(apiBaseUrl?: string): Promise<boolean> {
+  const token = getStoredSessionToken();
+  if (!token) return false;
+  const isLocalBackend =
+    apiBaseUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(apiBaseUrl.trim());
+  const url = isLocalBackend
+    ? `${normalizeBase(apiBaseUrl)}/api/v1/auth/verify`
+    : `${DEFAULT_AL_WORKER_URL}/api/auth/verify`;
+
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      clearStoredSessionToken();
+      return false;
+    }
+    return true;
+  } catch {
+    // Keep offline/transient network failures from falsely kicking out logged-in users
+    return true;
+  }
 }
 
 export async function fetchHealth(apiBaseUrl: string): Promise<HealthResponse> {
@@ -48,8 +150,6 @@ export async function fetchHealth(apiBaseUrl: string): Promise<HealthResponse> {
 const MAX_UPLOAD_LONG_SIDE = 2200;
 
 async function prepareImageForUpload(file: File): Promise<File> {
-  // Downscale oversized smartphone photos (>2200px, e.g. 12MP 4032x3024 ~4.5MB -> ~350KB)
-  // before upload for 10x faster transfer & server decode with zero OCR accuracy loss.
   if (!file.type.startsWith("image/") || file.size < 350 * 1024) {
     return file;
   }
@@ -103,8 +203,10 @@ export async function recognizeImage(
 
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/recognize`, {
     method: "POST",
+    headers: getAuthHeaders(),
     body: form,
   });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as RecognitionResponse;
 }
@@ -151,7 +253,7 @@ export async function downloadExcel(
 ): Promise<void> {
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/export-xlsx`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: getAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       filename: params.filename,
       sheet_title: params.sheetTitle || "인식결과",
@@ -164,6 +266,7 @@ export async function downloadExcel(
       cells: serializeCells(params.cells),
     }),
   });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   triggerBlobDownload(await res.blob(), params.filename);
 }
@@ -187,7 +290,7 @@ export async function downloadBatchExcel(
 ): Promise<void> {
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/export-xlsx-batch`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: getAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       filename: params.filename,
       sheets: params.sheets.map((s) => ({
@@ -203,6 +306,7 @@ export async function downloadBatchExcel(
       })),
     }),
   });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   triggerBlobDownload(await res.blob(), params.filename);
 }
@@ -224,18 +328,23 @@ export async function submitActiveLearningFeedback(
 
   const res = await fetch(`${normalizeBase(apiBaseUrl)}/api/v1/feedback`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: getAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       source_filename: sourceFilename,
       samples,
     }),
   });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as FeedbackBatchResponse;
 }
 
 export async function fetchActiveLearningStats(): Promise<ActiveLearningStats> {
-  const res = await fetch(`${DEFAULT_AL_WORKER_URL}/api/stats`, { method: "GET" });
+  const res = await fetch(`${DEFAULT_AL_WORKER_URL}/api/stats`, {
+    method: "GET",
+    headers: getAuthHeaders(),
+  });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as ActiveLearningStats;
 }
@@ -257,12 +366,42 @@ export async function syncFeedbackToCloud(
 
   const res = await fetch(`${DEFAULT_AL_WORKER_URL}/api/feedback`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: getAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       source_filename: sourceFilename,
       samples,
     }),
   });
+  handlePossibleAuthExpiry(res);
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as CloudFeedbackResponse;
+}
+
+export function flushKeepaliveFeedback(sourceFilename: string, cells: CellResult[]): void {
+  const token = getStoredSessionToken();
+  if (!token) return;
+  const samples = cells
+    .filter((c) => c.crop_base64 && c.text.trim().length > 0)
+    .map((c) => ({
+      cell_id: c.cell_id,
+      original_text: c.original_text ?? c.text,
+      corrected_text: c.text.trim(),
+      confidence: c.confidence,
+      action_type: c.edited ? "edited" : "confirmed",
+      crop_base64: c.crop_base64 as string,
+    }));
+  if (!samples.length) return;
+  try {
+    void fetch(`${DEFAULT_AL_WORKER_URL}/api/feedback`, {
+      method: "POST",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ source_filename: sourceFilename, samples }),
+    });
+  } catch {
+    // best-effort tab-close flush
+  }
 }

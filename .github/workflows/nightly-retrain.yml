@@ -42,9 +42,10 @@ jobs:
         id: check
         env:
           AL_WORKER_URL: ${{ secrets.AL_WORKER_URL }}
+          AL_ADMIN_SECRET: ${{ secrets.AL_ADMIN_SECRET }}
           FORCE_TRAIN: ${{ github.event.inputs.force_train }}
         run: |
-          RESP=$(curl -fsSL -A "lab-digit-ocr-retrainer/1.0" "${AL_WORKER_URL}/api/stats")
+          RESP=$(curl -fsSL -A "lab-digit-ocr-retrainer/1.0" -H "Authorization: Bearer ${AL_ADMIN_SECRET}" "${AL_WORKER_URL}/api/stats")
           echo "D1 Stats: $RESP"
           PENDING=$(echo "$RESP" | python3 -c "import sys, json; print(int(json.load(sys.stdin).get('pending_count', 0)))")
           echo "pending_count=$PENDING" >> "$GITHUB_OUTPUT"
@@ -169,7 +170,8 @@ jobs:
             --cpu-boost \
             --concurrency=2 \
             --timeout=180 \
-            --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173"
+            --set-env-vars="^@^APP_ENV=production@CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab.corg.app,https://lab-digit-ocr.pages.dev,https://*.lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173" \
+            --set-secrets="APP_SESSION_SECRET=app-session-secret:latest,APP_ACCESS_PASSCODE=app-access-passcode:latest"
 
           # Immediately purge older untagged digests to keep Artifact Registry <= 135 MB (< 0.5 GB free tier!)
           DIGESTS=$(gcloud artifacts docker images list "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${SERVICE}" \

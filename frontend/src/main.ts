@@ -1,13 +1,19 @@
 import {
+  clearStoredSessionToken,
   downloadBatchExcel,
   downloadExcel,
   fetchActiveLearningStats,
   fetchHealth,
-  getActiveLearningWorkerUrl,
+  flushKeepaliveFeedback,
   getDefaultApiBaseUrl,
+  getStoredSessionToken,
+  loginWithPasscode,
   recognizeImage,
+  setAuthExpiredHandler,
   syncFeedbackToCloud,
+  verifyStoredSession,
 } from "./api";
+import { isTutorialDismissed, tutorial } from "./tutorial";
 import type {
   ActiveLearningStats,
   CellResult,
@@ -93,6 +99,10 @@ interface LayoutPrefs {
 }
 
 interface AppState {
+  authenticated: boolean;
+  loginLoading: boolean;
+  loginError: string | null;
+  showPasscode: boolean;
   apiBaseUrl: string;
   health: HealthResponse | null;
   healthLoading: boolean;
@@ -114,11 +124,26 @@ interface AppState {
 
 let itemSeq = 1;
 
+function isTrustedRemoteApiUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:") return false;
+    return (
+      u.hostname === "lab-digit-ocr-api-5f4ry3kloq-de.a.run.app" ||
+      u.hostname === "lab-digit-ocr-api-612684318117.asia-east1.run.app" ||
+      u.hostname.endsWith(".corg.app")
+    );
+  } catch {
+    return false;
+  }
+}
+
 function resolveInitialApiUrl(): string {
   const saved = localStorage.getItem("lab_ocr_api_url");
   const isRemoteHost = location.hostname !== "localhost" && location.hostname !== "127.0.0.1";
-  if (saved && !(isRemoteHost && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(saved))) {
-    return saved;
+  if (saved) {
+    if (!isRemoteHost) return saved;
+    if (isTrustedRemoteApiUrl(saved)) return saved;
   }
   return getDefaultApiBaseUrl();
 }
@@ -183,6 +208,10 @@ function persistLayoutPrefs(): void {
 }
 
 const state: AppState = {
+  authenticated: Boolean(getStoredSessionToken()),
+  loginLoading: false,
+  loginError: null,
+  showPasscode: false,
   apiBaseUrl: resolveInitialApiUrl(),
   health: null,
   healthLoading: true,
@@ -532,28 +561,17 @@ async function flushAutoSync(showToast = false): Promise<void> {
 }
 
 function beaconFlushUnsynced(): void {
+  if (!state.authenticated) return;
   const dirty = getDirtyNumericFeedbackEntries();
-  if (!dirty.length || typeof navigator.sendBeacon !== "function") return;
+  if (!dirty.length) return;
   const byFile = new Map<string, CellResult[]>();
   for (const e of dirty) {
     const arr = byFile.get(e.item.file.name) ?? [];
     arr.push(e.cell);
     byFile.set(e.item.file.name, arr);
   }
-  const url = `${getActiveLearningWorkerUrl()}/api/feedback`;
   for (const [srcName, cells] of byFile.entries()) {
-    const payload = JSON.stringify({
-      source_filename: srcName,
-      samples: cells.map((c) => ({
-        cell_id: c.cell_id,
-        original_text: c.original_text ?? c.text,
-        corrected_text: c.text.trim(),
-        confidence: c.confidence,
-        action_type: c.edited ? "edited" : "confirmed",
-        crop_base64: c.crop_base64 as string,
-      })),
-    });
-    navigator.sendBeacon(url, new Blob([payload], { type: "application/json" }));
+    flushKeepaliveFeedback(srcName, cells);
   }
 }
 
@@ -1673,9 +1691,96 @@ function renderCenterStage(active: BatchItem | null): string {
   `;
 }
 
+function renderLoginGate(): string {
+  return `
+    <div class="auth-gate-shell">
+      <div class="auth-card">
+        <div class="auth-head">
+          <div class="auth-bot-badge" aria-hidden="true">
+            <svg width="34" height="34" viewBox="0 0 96 96">
+              <defs>
+                <radialGradient id="authOrb" cx="35%" cy="28%" r="72%">
+                  <stop offset="0%" stop-color="#e0f2fe"/>
+                  <stop offset="55%" stop-color="#38bdf8"/>
+                  <stop offset="100%" stop-color="#1d4ed8"/>
+                </radialGradient>
+              </defs>
+              <circle cx="48" cy="48" r="44" fill="url(#authOrb)"/>
+              <rect x="23" y="28" width="50" height="38" rx="15" fill="#ffffff"/>
+              <rect x="29" y="35" width="38" height="23" rx="9" fill="#0f172a"/>
+              <circle cx="40" cy="46" r="3.6" fill="#38bdf8"/>
+              <circle cx="56" cy="46" r="3.6" fill="#38bdf8"/>
+              <path d="M43 52 Q48 56 53 52" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div>
+            <h1 class="auth-title">실험지 표 → 엑셀</h1>
+            <div class="auth-credit">made by 김규일</div>
+          </div>
+        </div>
+        <p class="auth-desc">연구실 전용 도구입니다. 입장 비밀번호를 입력해 주세요.</p>
+        <form id="auth-login-form" class="auth-form" autocomplete="on">
+          <div class="auth-input-wrap">
+            <input
+              id="auth-passcode-input"
+              type="${state.showPasscode ? "text" : "password"}"
+              class="auth-input"
+              placeholder="비밀번호 입력"
+              autocomplete="current-password"
+              maxlength="64"
+              required
+              ${state.loginLoading ? "disabled" : ""}
+            />
+            <button
+              type="button"
+              id="btn-toggle-passcode"
+              class="auth-eye-btn"
+              title="${state.showPasscode ? "비밀번호 숨기기" : "비밀번호 보기"}"
+              aria-label="비밀번호 표시 전환"
+            >${state.showPasscode ? "숨김" : "보기"}</button>
+          </div>
+          ${state.loginError ? `<div class="auth-error" role="alert">${esc(state.loginError)}</div>` : ""}
+          <button type="submit" class="auth-submit-btn" ${state.loginLoading ? "disabled" : ""}>
+            ${state.loginLoading ? "확인 중..." : "입장하기"}
+          </button>
+        </form>
+        <p class="auth-hint">이 브라우저에서는 한 번 로그인하면 자동으로 유지됩니다.</p>
+      </div>
+    </div>
+  `;
+}
+
+function openTutorial(startIndex = 0): void {
+  if (!state.authenticated) return;
+  tutorial.start(
+    {
+      ensurePanelOpen: (panel) => {
+        if (panel === "header" && !state.layout.headerOpen) {
+          state.layout.headerOpen = true;
+          applyLayoutClasses();
+        } else if (panel === "left" && !state.layout.leftOpen) {
+          state.layout.leftOpen = true;
+          applyLayoutClasses();
+        } else if (panel === "right" && !state.layout.rightOpen) {
+          state.layout.rightOpen = true;
+          applyLayoutClasses();
+        }
+      },
+    },
+    startIndex
+  );
+}
+
 function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
+
+  if (!state.authenticated) {
+    if (tutorial.isOpen()) tutorial.close(false);
+    root.innerHTML = renderLoginGate();
+    bindLoginEvents();
+    return;
+  }
 
   const active = getActiveItem();
   const shellCls = [
@@ -1712,6 +1817,7 @@ function render(): void {
               <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
             </div>
             ${renderStatusDot()}
+            <button type="button" class="btn btn-icon-xs btn-help-dot" id="btn-help-tutorial" title="사용 방법 튜토리얼 보기" aria-label="사용 방법 튜토리얼">?</button>
             <button type="button" class="btn btn-icon-xs" id="btn-settings" title="API 및 판정 기준 설정" aria-label="설정">⚙</button>
             <button type="button" class="btn btn-icon-xs" id="btn-toggle-header" title="헤더 접기" aria-label="헤더 접기" aria-expanded="${state.layout.headerOpen}">▲</button>
           </div>
@@ -1861,6 +1967,8 @@ function bindEvents(): void {
 
   bindSplitResizer();
 
+  document.getElementById("btn-help-tutorial")?.addEventListener("click", () => openTutorial(0));
+
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = !state.showSettings;
     if (state.showSettings && !state.layout.leftOpen) {
@@ -1879,8 +1987,14 @@ function bindEvents(): void {
     const apiIn = document.getElementById("api-url") as HTMLInputElement | null;
     const rangeIn = document.getElementById("threshold-range") as HTMLInputElement | null;
     if (apiIn) {
-      state.apiBaseUrl = apiIn.value.trim() || getDefaultApiBaseUrl();
-      localStorage.setItem("lab_ocr_api_url", state.apiBaseUrl);
+      const candidate = apiIn.value.trim() || getDefaultApiBaseUrl();
+      const isRemoteHost = location.hostname !== "localhost" && location.hostname !== "127.0.0.1";
+      if (isRemoteHost && !isTrustedRemoteApiUrl(candidate)) {
+        state.toast = { type: "err", text: "보안상 허용된 공식 API 주소만 설정할 수 있습니다." };
+      } else {
+        state.apiBaseUrl = candidate;
+        localStorage.setItem("lab_ocr_api_url", state.apiBaseUrl);
+      }
     }
     if (rangeIn) state.confidenceThreshold = parseFloat(rangeIn.value);
     state.showSettings = false;
@@ -2039,8 +2153,62 @@ function bindEvents(): void {
   });
 }
 
+function bindLoginEvents(): void {
+  const input = document.getElementById("auth-passcode-input") as HTMLInputElement | null;
+  if (input) {
+    input.focus();
+  }
+  document.getElementById("btn-toggle-passcode")?.addEventListener("click", () => {
+    const val = input?.value ?? "";
+    state.showPasscode = !state.showPasscode;
+    render();
+    const nextIn = document.getElementById("auth-passcode-input") as HTMLInputElement | null;
+    if (nextIn) {
+      nextIn.value = val;
+      nextIn.focus();
+    }
+  });
+  document.getElementById("auth-login-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (state.loginLoading) return;
+    const pw = (document.getElementById("auth-passcode-input") as HTMLInputElement | null)?.value.trim() ?? "";
+    if (!pw) {
+      state.loginError = "비밀번호를 입력해 주세요.";
+      render();
+      return;
+    }
+    state.loginLoading = true;
+    state.loginError = null;
+    render();
+    try {
+      await loginWithPasscode(pw, state.apiBaseUrl);
+      state.authenticated = true;
+      state.loginLoading = false;
+      state.loginError = null;
+      render();
+      void refreshHealth();
+      void refreshActiveLearningStats();
+      if (!isTutorialDismissed()) {
+        window.setTimeout(() => openTutorial(0), 260);
+      }
+    } catch (err) {
+      state.loginLoading = false;
+      state.loginError = err instanceof Error ? err.message : "비밀번호가 올바르지 않습니다.";
+      render();
+    }
+  });
+}
+
+setAuthExpiredHandler(() => {
+  clearStoredSessionToken();
+  state.authenticated = false;
+  state.loginError = "세션이 만료되었습니다. 비밀번호를 다시 입력해 주세요.";
+  render();
+});
+
 // Global Ctrl+V image paste appends directly to the batch
 window.addEventListener("paste", (e) => {
+  if (!state.authenticated) return;
   if (document.activeElement?.tagName === "INPUT" || document.activeElement?.tagName === "TEXTAREA") return;
   const items = e.clipboardData?.items;
   if (!items) return;
@@ -2063,5 +2231,18 @@ document.addEventListener("visibilitychange", () => {
 });
 
 render();
-void refreshHealth();
-void refreshActiveLearningStats();
+if (state.authenticated) {
+  void verifyStoredSession(state.apiBaseUrl).then((ok) => {
+    if (!ok) {
+      state.authenticated = false;
+      state.loginError = null;
+      render();
+      return;
+    }
+    void refreshHealth();
+    void refreshActiveLearningStats();
+    if (!isTutorialDismissed()) {
+      window.setTimeout(() => openTutorial(0), 300);
+    }
+  });
+}

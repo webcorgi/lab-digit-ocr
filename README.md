@@ -3,7 +3,7 @@
 종이 실험지·측정표 사진을 올리면 AI가 손글씨 숫자를 읽어 **엑셀(`.xlsx`)**로 바꿔주는 무료 웹서비스입니다.  
 틀린 숫자만 고쳐 쓰면 매일 새벽 3시에 AI가 스스로 학습해 점점 더 정확해집니다.
 
-👉 **바로 사용하기:** https://lab-digit-ocr.pages.dev · `made by 김규일`
+👉 **바로 사용하기:** https://lab.corg.app · `made by 김규일` *(최초 1회 연구실 비밀번호 입력)*
 
 ## 사용 방법
 
@@ -42,8 +42,8 @@ flowchart LR
 
 ## 라이브 프로덕션 주소 (월 유지비 0원)
 
-* **웹서비스 (Cloudflare Pages)**: https://lab-digit-ocr.pages.dev
-* **ONNX 추론 API (Google Cloud Run, `asia-east1` Tier 1)**: https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app (`/health`, `/docs`)
+* **웹서비스 (Cloudflare Pages)**: https://lab.corg.app (보조 주소: https://lab-digit-ocr.pages.dev)
+* **ONNX 추론 API (Google Cloud Run, `asia-east1` Tier 1)**: https://lab-digit-ocr-api-5f4ry3kloq-de.a.run.app (`/health`)
 
 ---
 

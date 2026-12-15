@@ -13,10 +13,14 @@ const NUMERIC_RE = /^[0-9.,-]{1,12}$/;
 const MAX_BODY_BYTES = 1_500_000; // 1.5 MB max batch payload
 const MAX_SAMPLES_PER_REQ = 200;
 const MAX_CROP_CHARS = 65_000;
+const SESSION_TTL_SEC = 365 * 86400; // 1-year persistent browser login
+const MAX_SESSION_TTL_SEC = 400 * 86400;
+const LOGIN_RATE_WINDOW_SEC = 600;
+const LOGIN_MAX_FAILS = 15;
 
 function isOriginAllowed(origin, env) {
   if (!origin) return false;
-  const list = String(env.ALLOWED_ORIGINS || "https://lab-digit-ocr.pages.dev")
+  const list = String(env.ALLOWED_ORIGINS || "https://lab.corg.app,https://lab-digit-ocr.pages.dev")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -29,7 +33,7 @@ function corsHeaders(request, env) {
   const origin = request.headers.get("Origin") || "";
   const allowed = isOriginAllowed(origin, env);
   return {
-    "Access-Control-Allow-Origin": allowed ? origin : "https://lab-digit-ocr.pages.dev",
+    "Access-Control-Allow-Origin": allowed ? origin : "https://lab.corg.app",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "86400",
@@ -37,15 +41,28 @@ function corsHeaders(request, env) {
   };
 }
 
-function jsonResponse(request, env, data, status = 200) {
+function jsonResponse(request, env, data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
       ...corsHeaders(request, env),
+      ...extraHeaders,
     },
   });
+}
+
+async function constantTimeEqualStr(aStr, bStr) {
+  const enc = new TextEncoder();
+  const [aHash, bHash] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(aStr))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(bStr))),
+  ]);
+  return crypto.subtle.timingSafeEqual(new Uint8Array(aHash), new Uint8Array(bHash));
 }
 
 async function verifyAdminBearer(request, env) {
@@ -53,15 +70,117 @@ async function verifyAdminBearer(request, env) {
   if (!expected || expected.length < 16) return false;
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return false;
-  const provided = auth.slice(7);
+  return await constantTimeEqualStr(auth.slice(7).trim(), expected);
+}
+
+async function hmacSha256B64Url(secret, message) {
   const enc = new TextEncoder();
-  const [aHash, bHash] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(provided)),
-    crypto.subtle.digest("SHA-256", enc.encode(expected)),
-  ]);
-  const a = new Uint8Array(aHash);
-  const b = new Uint8Array(bHash);
-  return crypto.subtle.timingSafeEqual(a, b);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return base64UrlEncode(sig);
+}
+
+async function issueUserSessionToken(secret) {
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+  const rand = new Uint8Array(8);
+  crypto.getRandomValues(rand);
+  const nonce = Array.from(rand)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const payload = `v1.${exp}.${nonce}`;
+  const sig = await hmacSha256B64Url(secret, payload);
+  return { token: `${payload}.${sig}`, exp };
+}
+
+async function verifyUserSessionToken(request, env) {
+  const secret = String(env.APP_SESSION_SECRET || "");
+  if (!secret || secret.length < 16) return null;
+  const auth = request.headers.get("Authorization") || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const token = auth.slice(7).trim();
+  const parts = token.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return null;
+  const [, expStr, nonce, providedSig] = parts;
+  if (!/^\d+$/.test(expStr) || nonce.length < 8 || nonce.length > 64) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= nowSec || exp > nowSec + MAX_SESSION_TTL_SEC) return null;
+  const expectedSig = await hmacSha256B64Url(secret, `v1.${expStr}.${nonce}`);
+  const ok = await constantTimeEqualStr(providedSig, expectedSig);
+  return ok ? exp : null;
+}
+
+async function handleAuthLogin(request, env) {
+  const sessionSecret = String(env.APP_SESSION_SECRET || "");
+  const expectedPasscode = String(env.APP_ACCESS_PASSCODE || "");
+  if (!sessionSecret || !expectedPasscode) {
+    return jsonResponse(request, env, { error: "auth_not_configured" }, 503);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(request, env, { error: "invalid_json", detail: "잘못된 요청입니다." }, 400);
+  }
+
+  const passcode = String(body?.passcode || "").trim();
+  if (!passcode || passcode.length > 64) {
+    return jsonResponse(request, env, { error: "invalid_passcode", detail: "비밀번호를 입력해 주세요." }, 400);
+  }
+
+  const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ipHash = (await sha256Hex(`${clientIp}|${sessionSecret}`)).slice(0, 32);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const rlRow = await env.DB.prepare(
+    `SELECT fail_count, window_start FROM auth_rate_limits WHERE ip_hash = ?`
+  )
+    .bind(ipHash)
+    .first();
+
+  if (rlRow && nowSec - Number(rlRow.window_start) < LOGIN_RATE_WINDOW_SEC) {
+    if (Number(rlRow.fail_count) >= LOGIN_MAX_FAILS) {
+      const retry = Math.max(1, LOGIN_RATE_WINDOW_SEC - (nowSec - Number(rlRow.window_start)));
+      return jsonResponse(
+        request,
+        env,
+        { error: "rate_limited", detail: `로그인 시도가 너무 많습니다. ${retry}초 후 다시 시도해 주세요.` },
+        429,
+        { "Retry-After": String(retry) }
+      );
+    }
+  }
+
+  const matched = await constantTimeEqualStr(passcode, expectedPasscode);
+  if (!matched) {
+    const withinWindow = rlRow && nowSec - Number(rlRow.window_start) < LOGIN_RATE_WINDOW_SEC;
+    const nextFails = withinWindow ? Number(rlRow.fail_count) + 1 : 1;
+    const winStart = withinWindow ? Number(rlRow.window_start) : nowSec;
+    await env.DB.prepare(
+      `INSERT INTO auth_rate_limits (ip_hash, fail_count, window_start) VALUES (?, ?, ?)
+       ON CONFLICT(ip_hash) DO UPDATE SET fail_count = excluded.fail_count, window_start = excluded.window_start`
+    )
+      .bind(ipHash, nextFails, winStart)
+      .run();
+    console.log(JSON.stringify({ event: "auth_login_failed", ip_hash: ipHash.slice(0, 8), fails: nextFails }));
+    return jsonResponse(request, env, { error: "invalid_passcode", detail: "비밀번호가 올바르지 않습니다." }, 401);
+  }
+
+  await env.DB.prepare(`DELETE FROM auth_rate_limits WHERE ip_hash = ?`).bind(ipHash).run();
+  const { token, exp } = await issueUserSessionToken(sessionSecret);
+  console.log(JSON.stringify({ event: "auth_login_ok", ip_hash: ipHash.slice(0, 8) }));
+  return jsonResponse(request, env, {
+    ok: true,
+    token,
+    expires_at: new Date(exp * 1000).toISOString(),
+  });
 }
 
 async function sha256Hex(input) {
@@ -364,7 +483,7 @@ function buildCloudBuildPayload(env, opts = {}) {
     "set -euo pipefail",
     `if [ ! -f /workspace/.gate_passed ] || [ "${skipDeploy}" = "true" ]; then echo "Skipping Cloud Run deploy (skip_deploy=${skipDeploy})"; exit 0; fi`,
     `IMAGE="asia-east1-docker.pkg.dev/${projectId}/lab-digit-ocr/lab-digit-ocr-api:latest"`,
-    `gcloud run deploy lab-digit-ocr-api --project="${projectId}" --region="asia-east1" --image="$$IMAGE" --platform=managed --allow-unauthenticated --min-instances=0 --max-instances=3 --cpu=1 --memory=1Gi --cpu-boost --concurrency=2 --timeout=180 --set-env-vars="^@^CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab-digit-ocr.pages.dev,https://*.pages.dev,http://localhost:5173"`,
+    `gcloud run deploy lab-digit-ocr-api --project="${projectId}" --region="asia-east1" --image="$$IMAGE" --platform=managed --allow-unauthenticated --min-instances=0 --max-instances=3 --cpu=1 --memory=1Gi --cpu-boost --concurrency=2 --timeout=180 --set-env-vars="^@^APP_ENV=production@CONFIDENCE_THRESHOLD=0.95@MAX_UPLOAD_MB=10@MAX_CELLS_PER_IMAGE=800@ALLOWED_ORIGINS=https://lab.corg.app,https://lab-digit-ocr.pages.dev,https://*.lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173" --set-secrets="APP_SESSION_SECRET=app-session-secret:latest,APP_ACCESS_PASSCODE=app-access-passcode:latest"`,
     `DIGESTS=$(gcloud artifacts docker images list "asia-east1-docker.pkg.dev/${projectId}/lab-digit-ocr/lab-digit-ocr-api" --include-tags --filter="-tags:latest" --format="value(version)")`,
     'for D in $$DIGESTS; do echo "Purging old untagged digest: $$D"; gcloud artifacts docker images delete "asia-east1-docker.pkg.dev/' + projectId + '/lab-digit-ocr/lab-digit-ocr-api@$${D}" --quiet || true; done',
     `gcloud storage cp /workspace/updated_parseq.pt "gs://${bucket}/base_parseq.pt" --quiet`,
@@ -496,13 +615,29 @@ export default {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/health" && request.method === "GET") {
-        const stats = await getStats(env);
-        return jsonResponse(request, env, { status: "ok", ...stats });
+        return jsonResponse(request, env, { status: "ok" });
+      }
+      if (url.pathname === "/api/auth/login" && request.method === "POST") {
+        return await handleAuthLogin(request, env);
+      }
+      if (url.pathname === "/api/auth/verify" && request.method === "GET") {
+        const exp = await verifyUserSessionToken(request, env);
+        if (!exp) return jsonResponse(request, env, { authenticated: false, error: "unauthorized" }, 401);
+        return jsonResponse(request, env, { authenticated: true, expires_at: new Date(exp * 1000).toISOString() });
       }
       if (url.pathname === "/api/stats" && request.method === "GET") {
+        const hasSession = Boolean(await verifyUserSessionToken(request, env));
+        const hasAdmin = hasSession ? false : await verifyAdminBearer(request, env);
+        if (!hasSession && !hasAdmin) {
+          return jsonResponse(request, env, { error: "unauthorized" }, 401);
+        }
         return jsonResponse(request, env, await getStats(env));
       }
       if (url.pathname === "/api/feedback" && request.method === "POST") {
+        const hasSession = Boolean(await verifyUserSessionToken(request, env));
+        if (!hasSession) {
+          return jsonResponse(request, env, { error: "unauthorized" }, 401);
+        }
         return await handlePostFeedback(request, env);
       }
       if (url.pathname === "/api/export-dataset" && request.method === "GET") {

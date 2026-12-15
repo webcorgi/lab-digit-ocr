@@ -218,3 +218,75 @@ def test_recognize_accepts_manual_rotation_and_returns_upright_preview(temp_onnx
     assert body["upright_image_base64"].startswith("data:image/jpeg;base64,")
 
 
+def test_auth_gate_and_production_hardening(temp_onnx_models_dir: Path, tmp_path: Path):
+    cfg = Settings(
+        app_name="Prod Lab OCR",
+        model_dir=temp_onnx_models_dir,
+        active_learning_dir=tmp_path / "al",
+        confidence_threshold=0.95,
+        max_upload_bytes=5 * 1024 * 1024,
+        max_cells_per_image=100,
+        allowed_origins=[
+            "https://lab.corg.app",
+            "https://lab-digit-ocr.pages.dev",
+            "https://*.lab-digit-ocr.pages.dev",
+        ],
+        retrain_min_samples=100,
+        retrain_target_samples=200,
+        app_env="production",
+        app_session_secret="test-session-secret-0123456789abcdef",
+        app_access_passcode="lab0",
+    )
+    client = TestClient(create_app(cfg))
+
+    # Production disables Swagger/OpenAPI docs & attaches security headers
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("x-frame-options") == "DENY"
+
+    # Strict CORS allows lab.corg.app and rejects unrelated pages.dev origin
+    ok_cors = client.options(
+        "/api/v1/recognize",
+        headers={"Origin": "https://lab.corg.app", "Access-Control-Request-Method": "POST"},
+    )
+    assert ok_cors.headers.get("access-control-allow-origin") == "https://lab.corg.app"
+    bad_cors = client.options(
+        "/api/v1/recognize",
+        headers={"Origin": "https://evil.pages.dev", "Access-Control-Request-Method": "POST"},
+    )
+    assert bad_cors.headers.get("access-control-allow-origin") is None
+
+    # Unauthenticated calls to protected routes return 401
+    png = create_ruled_table_image(rows=2, cols=2)
+    assert client.post("/api/v1/recognize", files={"file": ("s.png", png, "image/png")}).status_code == 401
+    assert client.get("/api/v1/auth/verify").status_code == 401
+    assert (
+        client.post(
+            "/api/v1/recognize",
+            files={"file": ("s.png", png, "image/png")},
+            headers={"Authorization": "Bearer v1.9999999999.deadbeef.tampered"},
+        ).status_code
+        == 401
+    )
+
+    # Wrong passcode returns 401; correct passcode mints signed session token
+    assert client.post("/api/v1/auth/login", json={"passcode": "wrong"}).status_code == 401
+    login = client.post("/api/v1/auth/login", json={"passcode": "lab0"})
+    assert login.status_code == 200
+    token = login.json()["token"]
+    assert token.startswith("v1.")
+
+    # Valid Bearer token unlocks /auth/verify and /recognize
+    assert client.get("/api/v1/auth/verify", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    rec = client.post(
+        "/api/v1/recognize",
+        files={"file": ("s.png", png, "image/png")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert rec.status_code == 200
+
+
+

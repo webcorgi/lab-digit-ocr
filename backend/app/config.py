@@ -23,6 +23,9 @@ class Settings:
     allowed_origins: list[str]
     retrain_min_samples: int
     retrain_target_samples: int
+    app_env: str = "development"
+    app_session_secret: str = ""
+    app_access_passcode: str = ""
 
 
 def get_settings() -> Settings:
@@ -38,9 +41,12 @@ def get_settings() -> Settings:
         allowed_origins=_parse_origins(
             os.getenv(
                 "ALLOWED_ORIGINS",
-                "http://localhost:5173,http://127.0.0.1:5173,https://*.pages.dev",
+                "https://lab.corg.app,https://lab-digit-ocr.pages.dev,https://*.lab-digit-ocr.pages.dev,http://localhost:5173,http://127.0.0.1:5173",
             )
         ),
         retrain_min_samples=int(os.getenv("RETRAIN_MIN_SAMPLES", "100")),
         retrain_target_samples=int(os.getenv("RETRAIN_TARGET_SAMPLES", "200")),
+        app_env=os.getenv("APP_ENV", "development").strip().lower(),
+        app_session_secret=os.getenv("APP_SESSION_SECRET", "").strip(),
+        app_access_passcode=os.getenv("APP_ACCESS_PASSCODE", "").strip(),
     )
