@@ -11,12 +11,16 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 from threading import Lock
 
+from PIL import Image
+
 from app.charset import is_valid_numeric_text, sanitize_numeric_text
 from app.schemas import FeedbackBatchRequest, FeedbackBatchResponse
+from app.table_structure import is_vertical_ditto_crop
 
 
 class ActiveLearningStore:
@@ -40,14 +44,17 @@ class ActiveLearningStore:
             with self.ledger_path.open("r", encoding="utf-8") as f:
                 return sum(1 for line in f if line.strip())
 
-    def _validate_b64_image(self, data_uri: str) -> bool:
+    def _decode_valid_png(self, data_uri: str) -> Image.Image | None:
         try:
             payload = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
             raw = base64.b64decode(payload, validate=True)
             # PNG signature check + 256 KB max per cropped cell
-            return len(raw) <= 256 * 1024 and raw.startswith(b"\x89PNG\r\n\x1a\n")
+            if len(raw) > 256 * 1024 or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                return None
+            with Image.open(io.BytesIO(raw)) as im:
+                return im.convert("RGB")
         except Exception:
-            return False
+            return None
 
     def save_batch(self, req: FeedbackBatchRequest) -> FeedbackBatchResponse:
         saved = 0
@@ -57,7 +64,15 @@ class ActiveLearningStore:
         lines_to_write: list[str] = []
         for sample in req.samples:
             cleaned = sanitize_numeric_text(sample.corrected_text)
-            if not is_valid_numeric_text(cleaned) or not self._validate_b64_image(sample.crop_base64):
+            orig_clean = (sample.original_text or "").strip()
+            if sample.exclude_from_training or orig_clean in ("↓", "|"):
+                rejected += 1
+                continue
+            crop_img = self._decode_valid_png(sample.crop_base64)
+            if not is_valid_numeric_text(cleaned) or crop_img is None:
+                rejected += 1
+                continue
+            if is_vertical_ditto_crop(crop_img):
                 rejected += 1
                 continue
 

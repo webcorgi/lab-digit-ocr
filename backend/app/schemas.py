@@ -42,6 +42,8 @@ class CellResult(BaseModel):
     crop_base64: str | None = None
     edited: bool = False
     original_text: str | None = None
+    is_ditto: bool = False
+    trainable: bool = True
 
 
 class RecognitionResponse(BaseModel):
@@ -114,6 +116,7 @@ class FeedbackSampleInput(BaseModel):
     corrected_text: str = Field(min_length=1, max_length=32)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     crop_base64: str = Field(min_length=20)
+    exclude_from_training: bool = False
 
 
 class FeedbackBatchRequest(BaseModel):

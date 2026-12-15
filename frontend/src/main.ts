@@ -402,25 +402,65 @@ let autoSyncTimer: number | null = null;
 const syncedFingerprints = new Map<string, string>();
 const AUTO_SYNC_DEBOUNCE_MS = 3_000;
 
+function isCellExcludedFromTraining(c: CellResult): boolean {
+  const orig = (c.original_text ?? "").trim();
+  const reason = c.review_reason ?? "";
+  return Boolean(
+    c.trainable === false ||
+      c.is_ditto ||
+      c.exclude_from_training ||
+      orig === "↓" ||
+      orig === "|" ||
+      reason.includes("ditto") ||
+      reason.includes("vertical_arrow")
+  );
+}
+
 function cellSyncFingerprint(c: CellResult): string {
-  return `${c.text.trim()}|${c.edited ? 1 : 0}|${c.confirmed ? 1 : 0}`;
+  return `${c.text.trim()}|${c.edited ? 1 : 0}|${c.confirmed ? 1 : 0}|${isCellExcludedFromTraining(c) ? 1 : 0}`;
 }
 
 function getDirtyNumericFeedbackEntries(): Array<{ item: BatchItem; cell: CellResult; fpKey: string; fpVal: string }> {
-  const out: Array<{ item: BatchItem; cell: CellResult; fpKey: string; fpVal: string }> = [];
+  const candidates: Array<{ item: BatchItem; cell: CellResult; fpKey: string; fpVal: string }> = [];
+  // Detect manual ditto-column edits (>=3 cells in same column with orig '1'/'↓' all changed to same non-'1' value)
+  const dittoGroupCounts = new Map<string, number>();
   for (const item of state.items) {
     for (const cell of item.cells) {
-      if (!(cell.edited || (cell.confirmed && cell.needs_review))) continue;
+      if (!cell.edited || isCellExcludedFromTraining(cell)) continue;
+      const orig = (cell.original_text ?? "").trim();
       const trimmed = cell.text.trim();
-      if (!cell.crop_base64 || !trimmed || !ALLOWED_REGEX.test(trimmed) || trimmed.length > 12) continue;
-      const fpKey = `${item.id}:${cell.cell_id}`;
-      const fpVal = cellSyncFingerprint(cell);
-      if (syncedFingerprints.get(fpKey) !== fpVal) {
-        out.push({ item, cell, fpKey, fpVal });
+      if ((orig === "1" || orig === "↓" || orig === "|") && trimmed && trimmed !== "1" && (orig !== "1" || cell.confidence >= 0.88)) {
+        const gk = `${item.id}:${cell.col}:${trimmed}`;
+        dittoGroupCounts.set(gk, (dittoGroupCounts.get(gk) ?? 0) + 1);
       }
     }
   }
-  return out;
+
+  for (const item of state.items) {
+    for (const cell of item.cells) {
+      if (!(cell.edited || (cell.confirmed && cell.needs_review))) continue;
+      if (isCellExcludedFromTraining(cell)) continue;
+      const trimmed = cell.text.trim();
+      if (!cell.crop_base64 || !trimmed || !ALLOWED_REGEX.test(trimmed) || trimmed.length > 12) continue;
+      const orig = (cell.original_text ?? "").trim();
+      if (
+        cell.edited &&
+        (orig === "1" || orig === "↓" || orig === "|") &&
+        trimmed !== "1" &&
+        (orig !== "1" || cell.confidence >= 0.88) &&
+        (dittoGroupCounts.get(`${item.id}:${cell.col}:${trimmed}`) ?? 0) >= 3
+      ) {
+        cell.exclude_from_training = true;
+        continue;
+      }
+      const fpKey = `${item.id}:${cell.cell_id}`;
+      const fpVal = cellSyncFingerprint(cell);
+      if (syncedFingerprints.get(fpKey) !== fpVal) {
+        candidates.push({ item, cell, fpKey, fpVal });
+      }
+    }
+  }
+  return candidates;
 }
 
 function updateAutoSyncIndicator(): void {
@@ -883,22 +923,30 @@ function updateFocusStrip(): void {
     text: "텍스트",
     empty: "빈 칸",
   };
+  const isDitto = Boolean(sel.is_ditto);
+  const isExcluded = isCellExcludedFromTraining(sel);
   const statusText = sel.edited
-    ? "수정됨"
-    : confirmed
-      ? `✓ 맞음 확인됨 · ${(sel.confidence * 100).toFixed(1)}%`
-      : sel.cell_type === "empty"
-        ? "빈 칸"
-        : pending
-          ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
-          : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
+    ? isExcluded
+      ? "수정됨 (학습 제외)"
+      : "수정됨"
+    : isDitto
+      ? "↓ 화살표 자동 채움"
+      : confirmed
+        ? `✓ 맞음 확인됨 · ${(sel.confidence * 100).toFixed(1)}%`
+        : sel.cell_type === "empty"
+          ? "빈 칸"
+          : pending
+            ? `확인 필요 · ${(sel.confidence * 100).toFixed(1)}%`
+            : `${typeLabel[sel.cell_type] ?? ""} · ${(sel.confidence * 100).toFixed(1)}%`;
   const statusCls = pending
     ? "is-warn-txt"
-    : sel.edited
-      ? "is-edit-txt"
-      : confirmed
-        ? "is-ok-txt"
-        : "";
+    : isDitto
+      ? "is-ditto-txt"
+      : sel.edited
+        ? "is-edit-txt"
+        : confirmed
+          ? "is-ok-txt"
+          : "";
   const spanLabel =
     sel.row_span > 1 || sel.col_span > 1 ? ` (${sel.row_span}×${sel.col_span})` : "";
 
@@ -926,6 +974,16 @@ function updateFocusStrip(): void {
     `;
   }
 
+  const trainGuardHtml =
+    isDitto || sel.trainable === false
+      ? `<div class="focus-ditto-note">↓ 위 칸 화살표(동일값) · AI 숫자 학습 자동 제외</div>`
+      : sel.edited || (sel.confirmed && sel.needs_review)
+        ? `<label class="al-exclude-toggle" title="화살표(↓)·동일기호(〃) 등 실제 숫자가 아닌 기호일 때 체크하면 AI 학습에서 제외됩니다">
+             <input type="checkbox" id="chk-exclude-training" ${sel.exclude_from_training ? "checked" : ""} />
+             <span>화살표·동일기호 칸 (AI 학습 제외)</span>
+           </label>`
+        : "";
+
   strip.innerHTML = `
     <div class="focus-head">
       <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열${spanLabel}</span>
@@ -937,12 +995,17 @@ function updateFocusStrip(): void {
       <span class="focus-val mono">${esc(sel.text || "(빈 칸)")}</span>
       ${sel.edited && sel.original_text ? `<span class="focus-orig mono">원본 ${esc(sel.original_text)}</span>` : ""}
     </div>
+    ${trainGuardHtml}
     ${actionsHtml}
   `;
 
   document.getElementById("btn-confirm-cell")?.addEventListener("click", () => confirmCell(sel.cell_id, true));
   document.getElementById("btn-unconfirm-cell")?.addEventListener("click", () => unconfirmCell(sel.cell_id));
   document.getElementById("btn-clear-cell")?.addEventListener("click", () => clearCellValue(sel.cell_id));
+  document.getElementById("chk-exclude-training")?.addEventListener("change", (ev) => {
+    sel.exclude_from_training = (ev.target as HTMLInputElement).checked;
+    syncCellVisual(sel);
+  });
 }
 
 function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
@@ -1001,8 +1064,17 @@ function syncCellVisual(cell: CellResult): void {
     td.classList.toggle("is-warn", warn);
     td.classList.toggle("is-edited", cell.edited);
     td.classList.toggle("is-confirmed", confirmed);
+    td.classList.toggle("is-ditto", Boolean(cell.is_ditto));
     td.classList.toggle("is-invalid", invalid);
-    const suffix = cell.edited ? " (수정됨)" : confirmed ? " (맞음 확인)" : "";
+    const suffix = cell.is_ditto
+      ? " (화살표 자동 채움 · 학습 제외)"
+      : cell.edited
+        ? cell.exclude_from_training
+          ? " (수정됨 · 학습 제외)"
+          : " (수정됨)"
+        : confirmed
+          ? " (맞음 확인)"
+          : "";
     td.title = `${cell.row + 1}행 ${cell.col + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${suffix}`;
     const dot = td.querySelector<HTMLElement>(".cell-flag");
     if (dot) {
@@ -1012,6 +1084,9 @@ function syncCellVisual(cell: CellResult): void {
       } else if (cell.edited) {
         dot.className = "cell-flag flag-edit";
         dot.textContent = "";
+      } else if (cell.is_ditto && !warn) {
+        dot.className = "cell-flag flag-ditto";
+        dot.textContent = "↓";
       } else if (confirmed) {
         dot.className = "cell-flag flag-ok";
         dot.textContent = "✓";
@@ -1485,6 +1560,7 @@ function renderRightSidebar(active: BatchItem | null): string {
             <div><span class="lg-dot lg-warn"></span> 노란 칸 = 확인 필요</div>
             <div><span class="lg-dot lg-ok"></span> 초록 칸 = 맞음 확인됨</div>
             <div><span class="lg-dot lg-edit"></span> 파란 칸 = 수정됨</div>
+            <div><span class="lg-dot lg-ditto"></span> 보라 ↓ = 화살표 자동 채움 (학습 제외)</div>
             <div class="mono" style="margin-top:4px;color:var(--muted)">Enter 이동 · Ctrl+Enter 맞음</div>
           </div>
         `
@@ -1559,8 +1635,10 @@ function renderCenterStage(active: BatchItem | null): string {
         "bbox",
         c.edited
           ? "box-edited"
-          : c.confirmed
-            ? "box-confirmed"
+          : c.is_ditto
+            ? "box-ditto"
+            : c.confirmed
+              ? "box-confirmed"
             : c.cell_type === "empty"
               ? "box-empty"
               : c.cell_type === "header" || c.cell_type === "metadata"
@@ -1612,6 +1690,7 @@ function renderCenterStage(active: BatchItem | null): string {
         isHeader ? "is-header" : "",
         isMeta ? "is-meta" : "",
         isEmpty ? "is-empty-cell" : "",
+        cell.is_ditto ? "is-ditto" : "",
         warn ? "is-warn" : "",
         confirmed ? "is-confirmed" : "",
         cell.edited ? "is-edited" : "",
@@ -1626,11 +1705,13 @@ function renderCenterStage(active: BatchItem | null): string {
         ? `<span class="cell-flag flag-err">!</span>`
         : cell.edited
           ? `<span class="cell-flag flag-edit"></span>`
-          : confirmed
-            ? `<span class="cell-flag flag-ok">✓</span>`
-            : warn
-              ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
-              : `<span class="cell-flag"></span>`;
+          : cell.is_ditto && !warn
+            ? `<span class="cell-flag flag-ditto">↓</span>`
+            : confirmed
+              ? `<span class="cell-flag flag-ok">✓</span>`
+              : warn
+                ? `<span class="cell-flag flag-warn">${Math.round(cell.confidence * 100)}</span>`
+                : `<span class="cell-flag"></span>`;
 
       const spanAttr = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ""}${cSpan > 1 ? ` colspan="${cSpan}"` : ""}`;
       const useTextarea = cell.text.includes("\n");
@@ -1648,7 +1729,13 @@ function renderCenterStage(active: BatchItem | null): string {
             data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />`;
 
       const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${
-        cell.edited ? " (수정됨)" : confirmed ? " (맞음 확인)" : ""
+        cell.is_ditto
+          ? " (화살표 자동 채움 · 학습 제외)"
+          : cell.edited
+            ? " (수정됨)"
+            : confirmed
+              ? " (맞음 확인)"
+              : ""
       }`;
       tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
     }
@@ -2145,11 +2232,25 @@ function bindEvents(): void {
     inp.addEventListener("input", () => {
       const active = getActiveItem();
       const cell = active?.cells.find((x) => x.cell_id === id);
-      if (!cell) return;
+      if (!cell || !active) return;
       const orig = cell.original_text ?? cell.text;
       cell.text = inp.value;
       cell.edited = inp.value !== orig;
       if (cell.edited) cell.confirmed = false;
+      // If user edits an anchor cell directly above a ditto-arrow run, propagate to unmodified ditto children
+      if (!cell.is_ditto) {
+        let nextRow = cell.row + 1;
+        while (true) {
+          const child = active.cells.find((x) => x.col === cell.col && x.row === nextRow);
+          if (!child || !child.is_ditto || child.edited) break;
+          child.text = inp.value;
+          const childInp = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+            `[data-edit-cell="${CSS.escape(child.cell_id)}"]`
+          );
+          if (childInp) childInp.value = inp.value;
+          nextRow += 1;
+        }
+      }
       syncCellVisual(cell);
     });
   });

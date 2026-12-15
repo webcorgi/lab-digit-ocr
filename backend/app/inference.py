@@ -48,6 +48,7 @@ from app.preprocessing import (
 from app.schemas import CellResult, CellType, RecognitionResponse, RecognizeMode, RotationOption
 from app.table_structure import (
     TableCellRegion,
+    analyze_vertical_ditto_cell,
     cell_has_ink,
     clean_cell_crop,
     detect_adaptive_table_with_merges,
@@ -102,6 +103,107 @@ def normalize_numeric_prediction(text: str) -> str:
     if not any(ch.isdigit() for ch in s):
         return ""
     return s
+
+
+def resolve_vertical_ditto_arrows(
+    cells: list[CellResult],
+    ditto_geo_by_id: dict[str, dict[str, float | bool | str]],
+) -> int:
+    """Detect multi-cell vertical ditto arrows ('|' ... '↓') in a column and auto-fill from the anchor above.
+
+    Prevents both:
+      1) Vertical shafts being misread as '1'
+      2) Active-learning data poisoning (sets `is_ditto=True, trainable=False` on all ditto cells!)
+
+    Requires >= 2 horizontally aligned consecutive cells (with at least one full vertical shaft) so
+    standalone handwritten '1' digits are never falsely overwritten.
+    """
+    by_col: dict[int, list[CellResult]] = {}
+    for c in cells:
+        if c.col_span == 1 and c.row_span == 1 and c.cell_type not in ("header", "metadata"):
+            by_col.setdefault(c.col, []).append(c)
+
+    filled_count = 0
+    for col, col_cells in by_col.items():
+        # Never treat column 0 sequential row index (Sr. 1, 2, 3...) as ditto arrows
+        if col == 0 and any(c.text.strip() in ("2", "3", "4", "5") for c in col_cells):
+            continue
+
+        col_cells.sort(key=lambda c: c.row)
+        by_row = {c.row: c for c in col_cells}
+        n = len(col_cells)
+        i = 0
+        while i < n:
+            c0 = col_cells[i]
+            g0 = ditto_geo_by_id.get(c0.cell_id, {})
+            k0 = str(g0.get("kind", "none"))
+            if k0 not in ("shaft", "shaft_start"):
+                i += 1
+                continue
+
+            chain: list[tuple[CellResult, dict[str, float | bool | str]]] = [(c0, g0)]
+            j = i + 1
+            while j < n:
+                prev_c, prev_g = chain[-1]
+                curr_c = col_cells[j]
+                if curr_c.row != prev_c.row + 1:
+                    break
+                curr_g = ditto_geo_by_id.get(curr_c.cell_id, {})
+                ck = str(curr_g.get("kind", "none"))
+                if ck not in ("shaft", "arrowhead"):
+                    break
+                prev_bot_xc = float(prev_g.get("bot_xc", 0.5))
+                curr_top_xc = float(curr_g.get("top_xc", 0.5))
+                if abs(prev_bot_xc - curr_top_xc) > 0.24:
+                    break
+                chain.append((curr_c, curr_g))
+                j += 1
+                if ck == "arrowhead":
+                    break
+
+            has_shaft = any(str(g.get("kind")) == "shaft" for _, g in chain)
+            if len(chain) >= 2 and has_shaft:
+                anchor = by_row.get(chain[0][0].row - 1)
+                anchor_text = (
+                    anchor.text.strip()
+                    if (anchor is not None and anchor.cell_type not in ("header", "metadata", "empty"))
+                    else ""
+                )
+                if anchor is not None and anchor_text and anchor_text != "↓":
+                    for cell, _ in chain:
+                        cell.text = anchor_text
+                        cell.numeric_value = anchor.numeric_value
+                        cell.cell_type = anchor.cell_type
+                        cell.confidence = round(min(float(anchor.confidence), 0.96), 4)
+                        cell.char_confidences = [cell.confidence] * max(1, len(anchor_text))
+                        cell.original_text = anchor_text
+                        cell.is_ditto = True
+                        cell.trainable = False
+                        cell.needs_review = bool(anchor.needs_review)
+                        cell.review_reason = (
+                            f"ditto_arrow_autofill, {anchor.review_reason}"
+                            if (anchor.needs_review and anchor.review_reason)
+                            else "ditto_arrow_autofill"
+                        )
+                        filled_count += 1
+                else:
+                    for cell, _ in chain:
+                        cell.text = "↓"
+                        cell.numeric_value = None
+                        cell.cell_type = "text"
+                        cell.confidence = 0.85
+                        cell.char_confidences = [0.85]
+                        cell.original_text = "↓"
+                        cell.is_ditto = True
+                        cell.trainable = False
+                        cell.needs_review = True
+                        cell.review_reason = "vertical_arrow"
+                        filled_count += 1
+                i = j
+            else:
+                i += 1
+
+    return filled_count
 
 
 def apply_column_decimal_consistency(cells: list[CellResult]) -> None:
@@ -676,6 +778,7 @@ class LabDigitOCREngine:
         clean_whiten_crops: list[Image.Image | None] = [None] * n_reg
         is_header_flags: list[bool] = [False] * n_reg
         cell_state: list[str] = ["pending"] * n_reg  # empty | arrow | multiline | single_korean | single_numeric | body_candidate
+        ditto_geo_by_idx: dict[int, dict[str, float | bool | str]] = {}
 
         korean_crops: list[Image.Image] = []
         korean_tags: list[tuple] = []  # ("cell", reg_idx) or ("sub", reg_idx, line_idx)
@@ -755,9 +858,10 @@ class LabDigitOCREngine:
                 cell_state[idx] = "empty"
                 continue
 
-            if not is_header_row and is_vertical_arrow_only(raw_cell, border_coords=bc):
-                cell_state[idx] = "arrow"
-                continue
+            if not is_header_row and not is_footer_note and reg.col_span == 1 and reg.row_span == 1:
+                d_geo = analyze_vertical_ditto_cell(raw_cell, border_coords=bc)
+                if d_geo.get("kind") != "none":
+                    ditto_geo_by_idx[idx] = d_geo
 
             # Split stacked 2-line headers (e.g. '과경\n(mm)', '당도\n(°Brix)') when DBNet missed them
             if mode == "table" and self.korean_rec is not None and is_header_row and not is_wide_merged:
@@ -1114,6 +1218,8 @@ class LabDigitOCREngine:
                 else None
             )
 
+            is_ditto_cell = st == "arrow"
+            is_trainable_cell = (ctype == "number") and (not is_ditto_cell)
             cells.append(
                 CellResult(
                     cell_id=f"r{reg.row}_c{reg.col}_{idx}",
@@ -1132,10 +1238,23 @@ class LabDigitOCREngine:
                     crop_base64=crop_b64,
                     edited=False,
                     original_text=text,
+                    is_ditto=is_ditto_cell,
+                    trainable=is_trainable_cell,
                 )
             )
 
-        apply_column_decimal_consistency(cells)
+        ditto_geo_by_id = {
+            f"r{regions[idx].row}_c{regions[idx].col}_{idx}": geo
+            for idx, geo in ditto_geo_by_idx.items()
+        }
+        resolve_vertical_ditto_arrows(cells, ditto_geo_by_id)
+        apply_column_decimal_consistency([c for c in cells if not c.is_ditto])
+
+        # Recompute summary metrics after column-level ditto & decimal passes
+        low_conf_count = sum(1 for c in cells if c.needs_review)
+        non_empty_confs = [c.confidence for c in cells if c.cell_type != "empty"]
+        non_empty_conf_sum = float(sum(non_empty_confs))
+        non_empty_count = len(non_empty_confs)
 
         detected_date = extract_date_from_texts(metadata_lines + header_texts)
         sheet_title_suggestion = suggest_sheet_title(metadata_lines, header_texts, detected_date)

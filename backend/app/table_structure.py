@@ -920,24 +920,186 @@ def cell_has_ink(
     return True
 
 
+def analyze_vertical_ditto_cell(
+    crop: Image.Image,
+    border_coords: tuple[int, int, int, int] | None = None,
+) -> dict[str, float | bool | str]:
+    """Analyze a cell interior for a continuous vertical ditto shaft ('|') or downward arrowhead ('↓').
+
+    Strips outer left/right border shadow (~11% each side) so residual grid-line fringes never mask
+    the thin vertical stroke, while using per-row width & top/bottom border entry to separate
+    cross-cell ditto arrows from standalone handwritten '1's.
+    """
+    if border_coords is not None:
+        l, t, r, b = border_coords
+        gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
+    else:
+        gray = np.asarray(crop.convert("L"), dtype=np.float32)
+
+    h, w = gray.shape
+    if h < 12 or w < 12:
+        return {"kind": "none"}
+
+    mx = max(3, int(round(w * 0.11)))
+    my = max(1, int(round(h * 0.04)))
+    if (w - 2 * mx) < 8 or (h - 2 * my) < 8:
+        return {"kind": "none"}
+
+    inner = gray[my : h - my, mx : w - mx]
+    ih, iw = inner.shape
+    bg = float(np.percentile(inner, 85))
+    dyn = bg - float(np.percentile(inner, 2))
+    if dyn < 22.0:
+        return {"kind": "none"}
+
+    thresh = max(20.0, dyn * 0.35)
+    dark = (bg - inner) > thresh
+    row_has = dark.any(axis=1)
+    y_cov = float(row_has.mean())
+
+    band = max(2, int(round(ih * 0.12)))
+    top_rows = np.where(row_has[:band])[0]
+    bot_rows = np.where(row_has[ih - band :])[0] + (ih - band)
+    touches_top = len(top_rows) >= max(1, band // 2)
+    touches_bot = len(bot_rows) >= max(1, band // 2)
+
+    if not touches_top and not touches_bot:
+        return {"kind": "none"}
+
+    row_widths: list[int] = []
+    row_xcs: list[float] = []
+    for y in range(ih):
+        xs = np.where(dark[y])[0]
+        if len(xs) == 0:
+            continue
+        row_widths.append(int(xs[-1] - xs[0]) + 1)
+        row_xcs.append(float(xs.mean()))
+
+    if len(row_widths) < max(5, int(ih * 0.45)):
+        return {"kind": "none"}
+
+    med_w = float(np.median(row_widths))
+    p80_w = float(np.percentile(row_widths, 80))
+    xc_std = float(np.std(row_xcs)) / float(iw)
+
+    top_xcs = [float(np.where(dark[y])[0].mean()) for y in top_rows]
+    bot_xcs = [float(np.where(dark[y])[0].mean()) for y in bot_rows]
+    med_all_xc = (float(np.median(row_xcs)) + mx) / float(w)
+    top_xc = ((float(np.median(top_xcs)) + mx) / float(w)) if top_xcs else med_all_xc
+    bot_xc = ((float(np.median(bot_xcs)) + mx) / float(w)) if bot_xcs else med_all_xc
+
+    # 1. Full-height continuous thin vertical shaft crossing both top and bottom borders
+    if (
+        touches_top
+        and touches_bot
+        and y_cov >= 0.80
+        and med_w <= max(5.0, iw * 0.16)
+        and p80_w <= max(8.0, iw * 0.24)
+        and xc_std <= 0.12
+    ):
+        return {
+            "kind": "shaft",
+            "top_xc": top_xc,
+            "bot_xc": bot_xc,
+            "y_cov": y_cov,
+            "med_w_ratio": med_w / float(iw),
+            "xc_std": xc_std,
+            "touches_top": True,
+            "touches_bot": True,
+        }
+
+    # 2. Downward arrowhead terminator ('↓'): straight thin shaft entering top half + flared V/U head below
+    if touches_top:
+        mid_y = int(ih * 0.50)
+        upper_ws: list[int] = []
+        upper_xcs: list[float] = []
+        for y in range(mid_y):
+            xs = np.where(dark[y])[0]
+            if len(xs) > 0:
+                upper_ws.append(int(xs[-1] - xs[0]) + 1)
+                upper_xcs.append(float(xs.mean()))
+        lower_ws: list[int] = []
+        lower_xcs: list[float] = []
+        for y in range(mid_y, ih):
+            xs = np.where(dark[y])[0]
+            if len(xs) > 0:
+                lower_ws.append(int(xs[-1] - xs[0]) + 1)
+                lower_xcs.append(float(xs.mean()))
+
+        upper_cov = len(upper_ws) / float(max(1, mid_y))
+        if len(upper_ws) >= max(4, int(mid_y * 0.70)) and len(lower_ws) >= 3:
+            u_med_w = float(np.median(upper_ws))
+            u_p85_w = float(np.percentile(upper_ws, 85))
+            u_std = float(np.std(upper_xcs)) / float(iw)
+            u_xc = float(np.median(upper_xcs))
+            l_max_w = float(max(lower_ws))
+            l_xc = float(np.median(lower_xcs))
+            if (
+                upper_cov >= 0.72
+                and u_med_w <= max(5.0, iw * 0.16)
+                and u_p85_w <= max(8.0, iw * 0.24)
+                and u_std <= 0.11
+                and l_max_w >= max(u_med_w * 1.45, 7.5)
+                and l_max_w <= iw * 0.72
+                and abs(l_xc - u_xc) <= iw * 0.22
+            ):
+                return {
+                    "kind": "arrowhead",
+                    "top_xc": top_xc,
+                    "bot_xc": (l_xc + mx) / float(w),
+                    "y_cov": y_cov,
+                    "med_w_ratio": u_med_w / float(iw),
+                    "xc_std": u_std,
+                    "touches_top": True,
+                    "touches_bot": touches_bot,
+                }
+
+    # 3. Optional shaft start cap (vertical line starting inside top ditto cell and exiting bottom border)
+    if (
+        touches_bot
+        and not touches_top
+        and y_cov >= 0.55
+        and med_w <= max(5.0, iw * 0.16)
+        and p80_w <= max(8.0, iw * 0.24)
+        and xc_std <= 0.10
+    ):
+        return {
+            "kind": "shaft_start",
+            "top_xc": med_all_xc,
+            "bot_xc": bot_xc,
+            "y_cov": y_cov,
+            "med_w_ratio": med_w / float(iw),
+            "xc_std": xc_std,
+            "touches_top": False,
+            "touches_bot": True,
+        }
+
+    return {"kind": "none"}
+
+
+def is_vertical_ditto_crop(crop: Image.Image) -> bool:
+    """Return True if a standalone cropped cell image is a vertical ditto shaft or downward arrowhead."""
+    info = analyze_vertical_ditto_cell(crop, border_coords=None)
+    kind = info.get("kind")
+    if kind == "shaft":
+        return float(info.get("y_cov", 0.0)) >= 0.84 and float(info.get("med_w_ratio", 1.0)) <= 0.15
+    if kind == "arrowhead":
+        return True
+    return False
+
+
 def is_vertical_arrow_only(
     crop: Image.Image,
     border_coords: tuple[int, int, int, int] | None = None,
 ) -> bool:
-    """Detect cells containing only a thin vertical ditto/arrow line (e.g., downward arrow in lab logs)."""
-    l, t, r, b = border_coords if border_coords is not None else strip_cell_border_coords(crop)
-    gray = np.asarray(crop.convert("L"), dtype=np.float32)[t:b, l:r]
-    h, w = gray.shape
-    if h < 8 or w < 8:
-        return False
-    bg = float(np.percentile(gray, 85))
-    dark = (bg - gray) > 26.0
-    ys, xs = np.where(dark)
-    if len(xs) < 6:
-        return False
-    span_x = int(xs.max() - xs.min()) + 1
-    span_y = int(ys.max() - ys.min()) + 1
-    return span_x <= max(3, int(w * 0.16)) and span_y >= int(h * 0.72)
+    """Detect standalone cells containing only an ultra-strict full-height vertical ditto line."""
+    info = analyze_vertical_ditto_cell(crop, border_coords=border_coords)
+    return (
+        info.get("kind") == "shaft"
+        and float(info.get("y_cov", 0.0)) >= 0.92
+        and float(info.get("med_w_ratio", 1.0)) <= 0.11
+        and float(info.get("xc_std", 1.0)) <= 0.05
+    )
 
 
 def extract_date_from_texts(texts: list[str]) -> str | None:

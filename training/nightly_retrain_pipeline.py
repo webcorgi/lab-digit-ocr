@@ -22,6 +22,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tarfile
@@ -84,6 +85,76 @@ def decode_data_uri_to_png(uri: str, out_path: Path) -> bool:
         return True
     except Exception:
         return False
+
+
+def is_vertical_ditto_png(img_path: Path) -> bool:
+    """Poison guard: reject crops that contain only a vertical ditto shaft ('|') or downward arrowhead ('↓')."""
+    try:
+        with Image.open(img_path) as im:
+            gray = np.asarray(im.convert("L"), dtype=np.float32)
+    except Exception:
+        return False
+    h, w = gray.shape
+    if h < 12 or w < 12:
+        return False
+    mx = max(3, int(round(w * 0.11)))
+    my = max(1, int(round(h * 0.04)))
+    if (w - 2 * mx) < 8 or (h - 2 * my) < 8:
+        return False
+    inner = gray[my : h - my, mx : w - mx]
+    ih, iw = inner.shape
+    bg = float(np.percentile(inner, 85))
+    dyn = bg - float(np.percentile(inner, 2))
+    if dyn < 22.0:
+        return False
+    dark = (bg - inner) > max(20.0, dyn * 0.35)
+    row_has = dark.any(axis=1)
+    y_cov = float(row_has.mean())
+    band = max(2, int(round(ih * 0.12)))
+    touches_top = int(row_has[:band].sum()) >= max(1, band // 2)
+    touches_bot = int(row_has[ih - band :].sum()) >= max(1, band // 2)
+    if not touches_top:
+        return False
+
+    row_widths: list[int] = []
+    row_xcs: list[float] = []
+    for y in range(ih):
+        xs = np.where(dark[y])[0]
+        if len(xs) > 0:
+            row_widths.append(int(xs[-1] - xs[0]) + 1)
+            row_xcs.append(float(xs.mean()))
+    if len(row_widths) < max(5, int(ih * 0.45)):
+        return False
+    med_w = float(np.median(row_widths))
+    p80_w = float(np.percentile(row_widths, 80))
+    xc_std = float(np.std(row_xcs)) / float(iw)
+    # Full-height continuous thin vertical shaft '|'
+    if touches_top and touches_bot and y_cov >= 0.84 and med_w <= max(5.0, iw * 0.15) and p80_w <= max(8.0, iw * 0.24) and xc_std <= 0.12:
+        return True
+    # Downward arrowhead terminator '↓'
+    mid_y = int(ih * 0.50)
+    upper_ws = [int(np.where(dark[y])[0][-1] - np.where(dark[y])[0][0]) + 1 for y in range(mid_y) if row_has[y]]
+    upper_xcs = [float(np.where(dark[y])[0].mean()) for y in range(mid_y) if row_has[y]]
+    lower_ws = [int(np.where(dark[y])[0][-1] - np.where(dark[y])[0][0]) + 1 for y in range(mid_y, ih) if row_has[y]]
+    lower_xcs = [float(np.where(dark[y])[0].mean()) for y in range(mid_y, ih) if row_has[y]]
+    if len(upper_ws) >= max(4, int(mid_y * 0.70)) and len(lower_ws) >= 3:
+        u_med_w = float(np.median(upper_ws))
+        u_p85_w = float(np.percentile(upper_ws, 85))
+        u_std = float(np.std(upper_xcs)) / float(iw)
+        u_xc = float(np.median(upper_xcs))
+        l_max_w = float(max(lower_ws))
+        l_xc = float(np.median(lower_xcs))
+        if (
+            (len(upper_ws) / float(max(1, mid_y))) >= 0.72
+            and u_med_w <= max(5.0, iw * 0.16)
+            and u_p85_w <= max(8.0, iw * 0.24)
+            and u_std <= 0.11
+            and l_max_w >= max(u_med_w * 1.45, 7.5)
+            and l_max_w <= iw * 0.72
+            and abs(l_xc - u_xc) <= iw * 0.22
+        ):
+            return True
+    return False
 
 
 @torch.no_grad()
@@ -164,15 +235,45 @@ def main() -> None:
     d1_pending_rows: list[dict] = []
     d1_hist_rows: list[dict] = []
     pending_keys: list[str] = []
+    poison_skipped = 0
+
+    # Batch-level ditto-column poison guard: >=3 cells in same (file, col) with orig '1'/'↓' -> identical non-'1' label
+    col_ditto_counts: dict[tuple[str, str, str], int] = {}
+    for s in raw_samples:
+        src = str(s.get("source_filename", ""))
+        cid_raw = str(s.get("cell_id", ""))
+        m_col = re.search(r"r\d+_c(\d+)", cid_raw)
+        orig_t = str(s.get("original_text", "")).strip()
+        corr_t = sanitize_numeric_label(str(s.get("corrected_text", "")))
+        conf_v = float(s.get("confidence", 0.0) or 0.0)
+        if m_col and orig_t in ("1", "↓", "|") and corr_t and corr_t != "1" and (orig_t != "1" or conf_v >= 0.88):
+            gk = (src, m_col.group(1), corr_t)
+            col_ditto_counts[gk] = col_ditto_counts.get(gk, 0) + 1
 
     for s in raw_samples:
         key = str(s.get("sample_key", ""))
+        orig_t = str(s.get("original_text", "")).strip()
         lbl = sanitize_numeric_label(str(s.get("corrected_text", "")))
         if not key or not lbl or len(lbl) > 8:
             continue
+        if orig_t in ("↓", "|"):
+            poison_skipped += 1
+            continue
+        src = str(s.get("source_filename", ""))
+        cid_raw = str(s.get("cell_id", ""))
+        m_col = re.search(r"r\d+_c(\d+)", cid_raw)
+        conf_v = float(s.get("confidence", 0.0) or 0.0)
+        if m_col and orig_t == "1" and lbl != "1" and conf_v >= 0.88 and col_ditto_counts.get((src, m_col.group(1), lbl), 0) >= 3:
+            poison_skipped += 1
+            continue
+
         cid = f"d1_{key[:24]}"
         p_out = wh_dir / f"{cid}.png"
         if not decode_data_uri_to_png(str(s.get("crop_base64", "")), p_out):
+            continue
+        if is_vertical_ditto_png(p_out):
+            p_out.unlink(missing_ok=True)
+            poison_skipped += 1
             continue
         rec = {"id": cid, "label": lbl, "split": "train", "is_hard": True}
         if s.get("trained_at") is None:
@@ -180,6 +281,9 @@ def main() -> None:
             pending_keys.append(key)
         else:
             d1_hist_rows.append(rec)
+
+    if poison_skipped > 0:
+        print(f"[PoisonGuard] Skipped {poison_skipped} vertical ditto/arrow samples from training.", flush=True)
 
     d1_all_rows = d1_pending_rows + d1_hist_rows
     if len(d1_pending_rows) == 0 and not args.force:

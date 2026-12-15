@@ -1452,6 +1452,64 @@ body.is-resizing-v * {
   border-radius: 2px;
 }
 
+.cell-td.is-ditto {
+  background: #f5f3ff;
+}
+
+.cell-flag.flag-ditto {
+  color: #6d28d9;
+  font-size: 9px;
+  font-weight: 800;
+  top: 1px;
+  left: 2px;
+}
+
+.bbox.box-ditto {
+  border-color: rgba(124, 58, 237, 0.78);
+  background: rgba(139, 92, 246, 0.1);
+}
+
+.is-ditto-txt {
+  color: #6d28d9;
+}
+
+.focus-ditto-note {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  color: #5b21b6;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.al-exclude-toggle {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  font-size: 0.71rem;
+  color: #475569;
+  cursor: pointer;
+  user-select: none;
+}
+
+.al-exclude-toggle input {
+  margin: 0;
+  accent-color: #7c3aed;
+}
+
+.lg-dot.lg-ditto {
+  background: #ede9fe;
+  border-color: #7c3aed;
+}
+
 @media (max-width: 768px) {
   .brand-title {
     font-size: 0.76rem;

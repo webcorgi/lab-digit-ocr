@@ -35,6 +35,9 @@ export interface CellResult {
   edited: boolean;
   confirmed?: boolean;
   original_text: string | null;
+  is_ditto?: boolean;
+  trainable?: boolean;
+  exclude_from_training?: boolean;
 }
 
 export interface RecognitionResponse {

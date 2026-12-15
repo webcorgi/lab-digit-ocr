@@ -245,6 +245,21 @@ async function handlePostFeedback(request, env) {
   const stmts = [];
   let rejected = 0;
 
+  // Batch-level ditto-column poison guard: if >=3 cells in the same column have original '1'/'↓'
+  // (high conf >= 0.88) all edited to the same non-'1' value, treat as vertical ditto arrow edits.
+  const colDittoGroups = new Map();
+  for (const s of samples) {
+    const cid = String(s?.cell_id || "");
+    const m = cid.match(/r(\d+)_c(\d+)/);
+    const orig0 = String(s?.original_text ?? "").trim();
+    const corr0 = String(s?.corrected_text ?? "").trim();
+    const conf0 = Number(s?.confidence || 0);
+    if (m && (orig0 === "1" || orig0 === "↓" || orig0 === "|") && corr0 && corr0 !== "1" && (orig0 !== "1" || conf0 >= 0.88)) {
+      const gk = `${m[2]}|${corr0}`;
+      colDittoGroups.set(gk, (colDittoGroups.get(gk) || 0) + 1);
+    }
+  }
+
   for (const s of samples) {
     const cellId = String(s?.cell_id || "").trim().slice(0, 64);
     const orig = String(s?.original_text ?? "").trim().slice(0, 32);
@@ -252,9 +267,23 @@ async function handlePostFeedback(request, env) {
     const conf = Number.isFinite(Number(s?.confidence)) ? Math.max(0, Math.min(1, Number(s.confidence))) : 0;
     const actionType = s?.action_type === "confirmed" ? "confirmed" : "edited";
     const crop = String(s?.crop_base64 || "");
+    const mCol = cellId.match(/r(\d+)_c(\d+)/);
+    const isDittoGroupPoison = Boolean(
+      mCol &&
+      (orig === "1" || orig === "↓" || orig === "|") &&
+      corr !== "1" &&
+      (orig !== "1" || conf >= 0.88) &&
+      (colDittoGroups.get(`${mCol[2]}|${corr}`) || 0) >= 3
+    );
 
     if (
       !cellId ||
+      s?.exclude_from_training === true ||
+      s?.trainable === false ||
+      s?.is_ditto === true ||
+      orig === "↓" ||
+      orig === "|" ||
+      isDittoGroupPoison ||
       !NUMERIC_RE.test(corr) ||
       !crop.startsWith("data:image/") ||
       crop.length > MAX_CROP_CHARS
