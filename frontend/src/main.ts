@@ -13,6 +13,7 @@ import {
   syncFeedbackToCloud,
   verifyStoredSession,
 } from "./api";
+import { initAnalytics, trackEvent } from "./analytics";
 import { isTutorialDismissed, tutorial } from "./tutorial";
 import type {
   ActiveLearningStats,
@@ -680,6 +681,7 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
     state.activeItemId = newItems[0].id;
   }
   state.toast = rejected > 0 ? { type: "err", text: `지원 형식/용량 초과 파일 ${rejected}장은 제외되었습니다.` } : null;
+  trackEvent("ocr_upload", { file_count: toAdd.length, mode: state.mode });
   render();
   await processQueue();
 }
@@ -735,6 +737,12 @@ async function processQueue(): Promise<void> {
         const firstNonEmpty = next.cells.find((c) => c.cell_type !== "empty");
         next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
         next.status = "done";
+        trackEvent("ocr_complete", {
+          mode: res.mode_used,
+          rows: res.rows,
+          cols: res.cols,
+          low_conf_count: res.low_confidence_count,
+        });
         const curActive = getActiveItem();
         if (!curActive || curActive.status !== "done") {
           state.activeItemId = next.id;
@@ -1413,6 +1421,7 @@ async function copyCurrentTable(): Promise<void> {
   }
   try {
     await navigator.clipboard.writeText(lines.join("\n"));
+    trackEvent("excel_export", { export_type: "copy", sheet_count: 1 });
     setToast("ok", "현재 표를 복사했습니다. 엑셀에서 Ctrl+V로 붙여넣으세요.");
   } catch {
     setToast("err", "클립보드 복사에 실패했습니다.");
@@ -1438,6 +1447,7 @@ async function handleDownloadSingleExcel(): Promise<void> {
       includeAxisHeaders: isStrictNumericMode() ? true : false,
       cells: active.cells,
     });
+    trackEvent("excel_export", { export_type: "single", sheet_count: 1 });
     state.toast = { type: "ok", text: `${stem}_result.xlsx 파일을 다운로드했습니다.` };
   } catch (err) {
     state.toast = { type: "err", text: err instanceof Error ? err.message : "엑셀 생성에 실패했습니다." };
@@ -1474,6 +1484,7 @@ async function handleDownloadBatchExcel(): Promise<void> {
         cells: item.cells,
       })),
     });
+    trackEvent("excel_export", { export_type: "batch", sheet_count: doneItems.length });
     state.toast = {
       type: "ok",
       text: `${doneItems.length}장 통합 엑셀(${fname}, 시트 ${doneItems.length}개)을 다운로드했습니다.`,
@@ -2142,8 +2153,8 @@ function renderLoginGate(): string {
           </div>
         </div>
         <p class="auth-desc">연구실 전용 도구입니다. 입장 비밀번호를 입력해 주세요.</p>
-        <form id="auth-login-form" class="auth-form" autocomplete="on">
-          <div class="auth-input-wrap">
+        <form id="auth-login-form" class="auth-form" autocomplete="on" data-clarity-mask="true">
+          <div class="auth-input-wrap" data-clarity-mask="true">
             <input
               id="auth-passcode-input"
               type="${state.showPasscode ? "text" : "password"}"
@@ -2151,6 +2162,7 @@ function renderLoginGate(): string {
               placeholder="비밀번호 입력"
               autocomplete="current-password"
               maxlength="64"
+              data-clarity-mask="true"
               required
               ${state.loginLoading ? "disabled" : ""}
             />
@@ -2643,6 +2655,7 @@ function bindLoginEvents(): void {
       state.authenticated = true;
       state.loginLoading = false;
       state.loginError = null;
+      trackEvent("lab_login_success");
       render();
       void refreshHealth();
       void refreshActiveLearningStats();
@@ -2685,6 +2698,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") beaconFlushUnsynced();
 });
 
+initAnalytics();
 render();
 if (state.authenticated) {
   void verifyStoredSession(state.apiBaseUrl).then((ok) => {
