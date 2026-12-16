@@ -29,6 +29,8 @@ import "./styles.css";
 const ALLOWED_REGEX = /^[0-9.,-]*$/;
 const LOCAL_BANK_KEY = "lab_ocr_learning_bank_v1";
 const LAYOUT_PREFS_KEY = "lab_ocr_layout_prefs_v2";
+const HEADER_TEMPLATES_KEY = "lab_ocr_header_templates_v1";
+const MAX_UNDO_HISTORY = 50;
 
 interface SampleSheetSpec {
   name: string;
@@ -84,6 +86,31 @@ interface GridRect {
   c2: number;
 }
 
+interface TableSnapshot {
+  rows: number;
+  cols: number;
+  cells: CellResult[];
+  selectedCellId: string | null;
+  label: string;
+}
+
+interface HeaderTemplateCell {
+  row: number;
+  col: number;
+  row_span: number;
+  col_span: number;
+  text: string;
+}
+
+interface HeaderTemplate {
+  id: string;
+  name: string;
+  headerRows: number;
+  cols: number;
+  cells: HeaderTemplateCell[];
+  createdAt: string;
+}
+
 interface BatchItem {
   id: string;
   file: File;
@@ -98,6 +125,8 @@ interface BatchItem {
   selectedCellId: string | null;
   selectedRange: GridRect | null;
   mergePickMode: boolean;
+  undoStack: TableSnapshot[];
+  redoStack: TableSnapshot[];
 }
 
 interface LayoutPrefs {
@@ -107,6 +136,7 @@ interface LayoutPrefs {
   topPanePct: number;
   imageZoomPct: number;
   imageFitMode: "width" | "contain";
+  includeSummaryRows: boolean;
 }
 
 interface AppState {
@@ -130,6 +160,9 @@ interface AppState {
   onlyReviewFocus: boolean;
   toast: { type: "ok" | "err"; text: string } | null;
   learningBank: SavedCorrection[];
+  headerTemplates: HeaderTemplate[];
+  selectedTemplateId: string;
+  showTemplateSaveBox: boolean;
   layout: LayoutPrefs;
 }
 
@@ -139,6 +172,8 @@ let tutorialAutoShownThisSession = false;
 let cellDragState: { origin: GridRect; activated: boolean } | null = null;
 let mergeHoverRect: GridRect | null = null;
 let suppressCellClickUntil = 0;
+let lastTypedUndoCellId: string | null = null;
+let lastTypedUndoAt = 0;
 
 function isTrustedRemoteApiUrl(url: string): boolean {
   try {
@@ -183,6 +218,34 @@ function persistLearningBank(items: SavedCorrection[]): void {
   }
 }
 
+function loadHeaderTemplates(): HeaderTemplate[] {
+  try {
+    const raw = localStorage.getItem(HEADER_TEMPLATES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (t): t is HeaderTemplate =>
+        t &&
+        typeof t.id === "string" &&
+        typeof t.name === "string" &&
+        typeof t.headerRows === "number" &&
+        typeof t.cols === "number" &&
+        Array.isArray(t.cells)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function persistHeaderTemplates(templates: HeaderTemplate[]): void {
+  try {
+    localStorage.setItem(HEADER_TEMPLATES_KEY, JSON.stringify(templates.slice(-30)));
+  } catch {
+    // ignore storage quota overflow
+  }
+}
+
 function loadLayoutPrefs(): LayoutPrefs {
   const defaults: LayoutPrefs = {
     headerOpen: true,
@@ -191,6 +254,7 @@ function loadLayoutPrefs(): LayoutPrefs {
     topPanePct: 42,
     imageZoomPct: 100,
     imageFitMode: "width",
+    includeSummaryRows: false,
   };
   try {
     const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
@@ -209,6 +273,10 @@ function loadLayoutPrefs(): LayoutPrefs {
           ? Math.max(40, Math.min(240, parsed.imageZoomPct))
           : defaults.imageZoomPct,
       imageFitMode: parsed.imageFitMode === "contain" ? "contain" : "width",
+      includeSummaryRows:
+        typeof parsed.includeSummaryRows === "boolean"
+          ? parsed.includeSummaryRows
+          : defaults.includeSummaryRows,
     };
   } catch {
     return defaults;
@@ -222,6 +290,8 @@ function persistLayoutPrefs(): void {
     // ignore storage quota overflow
   }
 }
+
+const initialTemplates = loadHeaderTemplates();
 
 const state: AppState = {
   authenticated: Boolean(getStoredSessionToken()),
@@ -244,6 +314,9 @@ const state: AppState = {
   onlyReviewFocus: false,
   toast: null,
   learningBank: loadLearningBank(),
+  headerTemplates: initialTemplates,
+  selectedTemplateId: initialTemplates[0]?.id ?? "",
+  showTemplateSaveBox: false,
   layout: loadLayoutPrefs(),
 };
 
@@ -687,6 +760,8 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
     selectedCellId: null,
     selectedRange: null,
     mergePickMode: false,
+    undoStack: [],
+    redoStack: [],
   }));
 
   const wasEmpty = state.items.length === 0;
@@ -752,6 +827,8 @@ async function processQueue(): Promise<void> {
         next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
         next.selectedRange = null;
         next.mergePickMode = false;
+        next.undoStack = [];
+        next.redoStack = [];
         next.status = "done";
         trackEvent("ocr_complete", {
           mode: res.mode_used,
@@ -807,6 +884,8 @@ async function rerunAllItems(): Promise<void> {
     item.selectedCellId = null;
     item.selectedRange = null;
     item.mergePickMode = false;
+    item.undoStack = [];
+    item.redoStack = [];
   }
   render();
   await processQueue();
@@ -880,7 +959,7 @@ function selectCell(cellId: string, focusInput = false, scrollImage = true, pres
     const cSpan = Math.max(1, sel?.col_span ?? 1);
     const canSplit = Boolean(sel && (rSpan > 1 || cSpan > 1));
     splitBtn.disabled = !canSplit;
-    splitBtn.textContent = canSplit ? `⊞ 칸 나누기 (${rSpan}×${cSpan})` : "⊞ 칸 나누기";
+    splitBtn.textContent = canSplit ? `⊞ 나누기 (${rSpan}×${cSpan})` : "⊞ 나누기";
     splitBtn.classList.toggle("is-accent", canSplit);
   }
   if (scrollImage) {
@@ -913,10 +992,12 @@ function confirmCell(cellId: string, jumpNext = true): void {
   if (!active) return;
   const cell = active.cells.find((c) => c.cell_id === cellId);
   if (!cell || cell.edited) return;
+  pushUndoSnapshot(active, "맞음 확인");
   const remainingBefore = active.cells.filter((c) => isCellPendingReview(c));
   const curIdx = remainingBefore.findIndex((c) => c.cell_id === cellId);
   cell.confirmed = true;
   syncCellVisual(cell);
+  syncUndoRedoButtons();
   if (jumpNext) {
     const remainingAfter = active.cells.filter((c) => isCellPendingReview(c));
     if (remainingAfter.length > 0) {
@@ -933,8 +1014,10 @@ function unconfirmCell(cellId: string): void {
   if (!active) return;
   const cell = active.cells.find((c) => c.cell_id === cellId);
   if (!cell) return;
+  pushUndoSnapshot(active, "확인 취소");
   cell.confirmed = false;
   syncCellVisual(cell);
+  syncUndoRedoButtons();
 }
 
 function clearCellValue(cellId: string): void {
@@ -942,6 +1025,7 @@ function clearCellValue(cellId: string): void {
   if (!active) return;
   const cell = active.cells.find((c) => c.cell_id === cellId);
   if (!cell) return;
+  pushUndoSnapshot(active, "셀 비우기");
   const orig = cell.original_text ?? "";
   cell.text = "";
   cell.edited = orig !== "";
@@ -951,6 +1035,7 @@ function clearCellValue(cellId: string): void {
   );
   if (inp) inp.value = "";
   syncCellVisual(cell);
+  syncUndoRedoButtons();
 }
 
 function renderPreservingScroll(focusCellId?: string, scrollToEdge?: "bottom" | "right"): void {
@@ -1054,6 +1139,7 @@ function createManualCellAt(r: number, c: number, focusInput = true): CellResult
     return existing ?? null;
   }
   const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
+  pushUndoSnapshot(active, "새 칸 생성");
   const created = makeManualCell(r, c, sameRowHeader ? "header" : "number");
   active.cells.push(created);
   sortActiveCells(active);
@@ -1069,6 +1155,14 @@ function fillAllMissingSlots(): void {
   const active = getActiveItem();
   if (!active?.result) return;
   const covered = buildCoveredSlotSet(active.cells);
+  let missing = 0;
+  for (let r = 0; r < active.result.rows; r++) {
+    for (let c = 0; c < active.result.cols; c++) {
+      if (!covered.has(`${r}:${c}`)) missing++;
+    }
+  }
+  if (missing === 0) return;
+  pushUndoSnapshot(active, "누락 칸 생성");
   let firstCreatedId: string | null = null;
   let added = 0;
   for (let r = 0; r < active.result.rows; r++) {
@@ -1231,12 +1325,12 @@ function updateRangeSelectionVisual(): void {
       const rSpan = range.r2 - range.r1 + 1;
       const cSpan = range.c2 - range.c1 + 1;
       mergeBtn.disabled = false;
-      mergeBtn.textContent = `⊟ 칸 합치기 (${rSpan}×${cSpan})`;
+      mergeBtn.textContent = `⊟ 합치기 (${rSpan}×${cSpan})`;
       mergeBtn.classList.add("is-accent");
       mergeBtn.classList.remove("is-merge-active");
     } else {
       mergeBtn.disabled = !canPick;
-      mergeBtn.textContent = "⊟ 칸 합치기";
+      mergeBtn.textContent = "⊟ 합치기";
       mergeBtn.classList.remove("is-accent", "is-merge-active");
     }
   }
@@ -1254,10 +1348,10 @@ function updateRangeSelectionVisual(): void {
     } else if (mergeable && range) {
       const rSpan = range.r2 - range.r1 + 1;
       const cSpan = range.c2 - range.c1 + 1;
-      tipEl.textContent = `${rSpan}×${cSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`;
+      tipEl.textContent = `${rSpan}×${cSpan} 선택 · 합치기 / Del 비우기 / Ctrl+D 채우기`;
       tipEl.classList.add("is-highlight");
     } else {
-      tipEl.textContent = "드래그·Shift+클릭 합치기 · 행/열 번호 hover(+)·우클릭 사이 삽입";
+      tipEl.textContent = "Ctrl+Z 되돌리기 · Ctrl+D 채우기 · Ctrl+V 붙여넣기 · 우클릭 메뉴";
       tipEl.classList.remove("is-highlight");
     }
   }
@@ -1277,6 +1371,7 @@ function mergeCellRange(rawRect: GridRect): void {
 
   const rSpan = rect.r2 - rect.r1 + 1;
   const cSpan = rect.c2 - rect.c1 + 1;
+  pushUndoSnapshot(active, `칸 합치기 (${rSpan}×${cSpan})`);
   const inside: CellResult[] = [];
   const outside: CellResult[] = [];
   for (const cell of active.cells) {
@@ -1399,6 +1494,7 @@ function splitMergedCell(cellId: string): void {
   const r0 = cell.row;
   const c0 = cell.col;
   const childType: CellType = cell.cell_type === "header" ? "header" : "number";
+  pushUndoSnapshot(active, `칸 나누기 (${rSpan}×${cSpan})`);
 
   cell.row_span = 1;
   cell.col_span = 1;
@@ -1436,6 +1532,7 @@ function insertRowAt(rawRow: number): void {
   }
   const prevRows = active.result.rows;
   const targetRow = Math.max(0, Math.min(prevRows, Math.floor(rawRow)));
+  pushUndoSnapshot(active, `${targetRow + 1}행 삽입`);
   const anchor = active.selectedRange ?? getActiveAnchorRect(active);
   const preferredCol = Math.min(anchor?.c1 ?? 0, Math.max(0, active.result.cols - 1));
 
@@ -1495,6 +1592,7 @@ function insertColAt(rawCol: number): void {
   }
   const prevCols = active.result.cols;
   const targetCol = Math.max(0, Math.min(prevCols, Math.floor(rawCol)));
+  pushUndoSnapshot(active, `${targetCol + 1}열 삽입`);
   const anchor = active.selectedRange ?? getActiveAnchorRect(active);
   const preferredRow = Math.min(anchor?.r1 ?? 0, Math.max(0, active.result.rows - 1));
 
@@ -1570,6 +1668,618 @@ function insertColRelative(pos: "left" | "right"): void {
   insertColAt(targetCol);
 }
 
+// ============================================================================
+// UNDO / REDO, ROW & COL DELETION, BULK OPS (DELETE / CTRL+D), EXCEL PASTE, HEADER TEMPLATES
+// ============================================================================
+
+function cloneCellsForSnapshot(cells: CellResult[]): CellResult[] {
+  return cells.map((c) => ({
+    ...c,
+    bbox: [...c.bbox] as [number, number, number, number],
+    char_confidences: [...c.char_confidences],
+  }));
+}
+
+function syncUndoRedoButtons(): void {
+  const active = getActiveItem();
+  const undoBtn = document.getElementById("btn-undo") as HTMLButtonElement | null;
+  const redoBtn = document.getElementById("btn-redo") as HTMLButtonElement | null;
+  if (undoBtn) {
+    const n = active?.undoStack.length ?? 0;
+    undoBtn.disabled = n === 0;
+    const last = n > 0 && active ? active.undoStack[n - 1].label : "";
+    undoBtn.title = n > 0 ? `실행 취소: ${last} (Ctrl+Z)` : "실행 취소 (Ctrl+Z)";
+  }
+  if (redoBtn) {
+    const n = active?.redoStack.length ?? 0;
+    redoBtn.disabled = n === 0;
+    const last = n > 0 && active ? active.redoStack[n - 1].label : "";
+    redoBtn.title = n > 0 ? `다시 실행: ${last} (Ctrl+Y)` : "다시 실행 (Ctrl+Y)";
+  }
+}
+
+function pushUndoSnapshot(active: BatchItem, label: string, resetTypingCoalesce = true): void {
+  if (!active.result) return;
+  active.undoStack.push({
+    rows: active.result.rows,
+    cols: active.result.cols,
+    cells: cloneCellsForSnapshot(active.cells),
+    selectedCellId: active.selectedCellId,
+    label,
+  });
+  if (active.undoStack.length > MAX_UNDO_HISTORY) {
+    active.undoStack.shift();
+  }
+  active.redoStack = [];
+  if (resetTypingCoalesce) {
+    lastTypedUndoCellId = null;
+    lastTypedUndoAt = 0;
+  }
+}
+
+function undoTableChange(): void {
+  const active = getActiveItem();
+  if (!active?.result || active.undoStack.length === 0) return;
+  const snap = active.undoStack.pop()!;
+  active.redoStack.push({
+    rows: active.result.rows,
+    cols: active.result.cols,
+    cells: cloneCellsForSnapshot(active.cells),
+    selectedCellId: active.selectedCellId,
+    label: snap.label,
+  });
+  active.result.rows = snap.rows;
+  active.result.cols = snap.cols;
+  active.cells = cloneCellsForSnapshot(snap.cells);
+  sortActiveCells(active);
+  active.selectedCellId =
+    active.cells.find((c) => c.cell_id === snap.selectedCellId)?.cell_id ?? active.cells[0]?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  lastTypedUndoCellId = null;
+  lastTypedUndoAt = 0;
+  state.toast = { type: "ok", text: `실행 취소: ${snap.label}` };
+  scheduleAutoSync();
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function redoTableChange(): void {
+  const active = getActiveItem();
+  if (!active?.result || active.redoStack.length === 0) return;
+  const snap = active.redoStack.pop()!;
+  active.undoStack.push({
+    rows: active.result.rows,
+    cols: active.result.cols,
+    cells: cloneCellsForSnapshot(active.cells),
+    selectedCellId: active.selectedCellId,
+    label: snap.label,
+  });
+  active.result.rows = snap.rows;
+  active.result.cols = snap.cols;
+  active.cells = cloneCellsForSnapshot(snap.cells);
+  sortActiveCells(active);
+  active.selectedCellId =
+    active.cells.find((c) => c.cell_id === snap.selectedCellId)?.cell_id ?? active.cells[0]?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  lastTypedUndoCellId = null;
+  lastTypedUndoAt = 0;
+  state.toast = { type: "ok", text: `다시 실행: ${snap.label}` };
+  scheduleAutoSync();
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function applyDeleteSingleRow(active: BatchItem, targetRow: number): void {
+  if (!active.result) return;
+  active.result.rows -= 1;
+  const nextCells: CellResult[] = [];
+  for (const cell of active.cells) {
+    const rSpan = Math.max(1, cell.row_span ?? 1);
+    const r1 = cell.row;
+    const r2 = r1 + rSpan - 1;
+    if (r2 < targetRow) {
+      nextCells.push(cell);
+    } else if (r1 > targetRow) {
+      cell.row -= 1;
+      nextCells.push(cell);
+    } else if (r1 === targetRow && rSpan === 1) {
+      // Drop cell completely contained in deleted row
+    } else {
+      // Merged cell starting on or straddling targetRow shrinks vertically by 1
+      cell.row_span = Math.max(1, rSpan - 1);
+      nextCells.push(cell);
+    }
+  }
+  active.cells = nextCells;
+}
+
+function deleteRowRange(rawStart: number, rawEnd: number): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const rStart = Math.max(0, Math.min(rawStart, rawEnd));
+  const rEnd = Math.min(active.result.rows - 1, Math.max(rawStart, rawEnd));
+  if (rStart > rEnd) return;
+  const count = rEnd - rStart + 1;
+  if (active.result.rows - count < 1) {
+    setToast("err", "최소 1행은 남겨야 합니다.");
+    return;
+  }
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const preferredCol = Math.min(anchor?.c1 ?? 0, Math.max(0, active.result.cols - 1));
+  const label = count > 1 ? `${rStart + 1}~${rEnd + 1}행 삭제` : `${rStart + 1}행 삭제`;
+  pushUndoSnapshot(active, label);
+
+  for (let i = 0; i < count; i++) {
+    applyDeleteSingleRow(active, rStart);
+  }
+  sortActiveCells(active);
+  const nextRow = Math.min(rStart, active.result.rows - 1);
+  const nextFocus =
+    active.cells.find(
+      (c) =>
+        nextRow >= c.row &&
+        nextRow < c.row + Math.max(1, c.row_span ?? 1) &&
+        preferredCol >= c.col &&
+        preferredCol < c.col + Math.max(1, c.col_span ?? 1)
+    ) ?? active.cells.find((c) => c.row === nextRow) ?? active.cells[0] ?? null;
+
+  active.selectedCellId = nextFocus?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  state.toast = { type: "ok", text: `${label} 완료 (Ctrl+Z로 되돌리기 가능)` };
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function applyDeleteSingleCol(active: BatchItem, targetCol: number): void {
+  if (!active.result) return;
+  active.result.cols -= 1;
+  const nextCells: CellResult[] = [];
+  for (const cell of active.cells) {
+    const cSpan = Math.max(1, cell.col_span ?? 1);
+    const c1 = cell.col;
+    const c2 = c1 + cSpan - 1;
+    if (c2 < targetCol) {
+      nextCells.push(cell);
+    } else if (c1 > targetCol) {
+      cell.col -= 1;
+      nextCells.push(cell);
+    } else if (c1 === targetCol && cSpan === 1) {
+      // Drop cell completely contained in deleted column
+    } else {
+      // Merged cell starting on or straddling targetCol shrinks horizontally by 1
+      cell.col_span = Math.max(1, cSpan - 1);
+      nextCells.push(cell);
+    }
+  }
+  active.cells = nextCells;
+}
+
+function deleteColRange(rawStart: number, rawEnd: number): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const cStart = Math.max(0, Math.min(rawStart, rawEnd));
+  const cEnd = Math.min(active.result.cols - 1, Math.max(rawStart, rawEnd));
+  if (cStart > cEnd) return;
+  const count = cEnd - cStart + 1;
+  if (active.result.cols - count < 1) {
+    setToast("err", "최소 1열은 남겨야 합니다.");
+    return;
+  }
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const preferredRow = Math.min(anchor?.r1 ?? 0, Math.max(0, active.result.rows - 1));
+  const label = count > 1 ? `${cStart + 1}~${cEnd + 1}열 삭제` : `${cStart + 1}열 삭제`;
+  pushUndoSnapshot(active, label);
+
+  for (let i = 0; i < count; i++) {
+    applyDeleteSingleCol(active, cStart);
+  }
+  sortActiveCells(active);
+  const nextCol = Math.min(cStart, active.result.cols - 1);
+  const nextFocus =
+    active.cells.find(
+      (c) =>
+        preferredRow >= c.row &&
+        preferredRow < c.row + Math.max(1, c.row_span ?? 1) &&
+        nextCol >= c.col &&
+        nextCol < c.col + Math.max(1, c.col_span ?? 1)
+    ) ?? active.cells.find((c) => c.col === nextCol) ?? active.cells[0] ?? null;
+
+  active.selectedCellId = nextFocus?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  state.toast = { type: "ok", text: `${label} 완료 (Ctrl+Z로 되돌리기 가능)` };
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function deleteSelectedRows(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  if (!anchor) return;
+  deleteRowRange(anchor.r1, anchor.r2);
+}
+
+function deleteSelectedCols(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  if (!anchor) return;
+  deleteColRange(anchor.c1, anchor.c2);
+}
+
+function findCellCovering(cells: CellResult[], r: number, c: number): CellResult | undefined {
+  return cells.find(
+    (cell) =>
+      r >= cell.row &&
+      r < cell.row + Math.max(1, cell.row_span ?? 1) &&
+      c >= cell.col &&
+      c < cell.col + Math.max(1, cell.col_span ?? 1)
+  );
+}
+
+function clearSelectedRange(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const range = active.selectedRange;
+  if (!range || !isMergeableRect(active, range)) {
+    if (active.selectedCellId) clearCellValue(active.selectedCellId);
+    return;
+  }
+  const targets = active.cells.filter((cell) => {
+    const cr = getCellRect(cell);
+    return !(cr.r2 < range.r1 || cr.r1 > range.r2 || cr.c2 < range.c1 || cr.c1 > range.c2);
+  });
+  if (targets.length === 0) return;
+
+  pushUndoSnapshot(active, `선택 영역 비우기 (${targets.length}칸)`);
+  for (const cell of targets) {
+    const orig = cell.original_text ?? "";
+    cell.text = "";
+    cell.edited = orig !== "";
+    cell.confirmed = false;
+    cell.needs_review = false;
+  }
+  state.toast = { type: "ok", text: `선택한 ${targets.length}칸의 값을 비웠습니다.` };
+  scheduleAutoSync();
+  renderPreservingScroll();
+}
+
+function fillDownSelection(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const rect = active.selectedRange ?? getActiveAnchorRect(active);
+  if (!rect) return;
+
+  const isMultiRow = rect.r2 > rect.r1;
+  if (!isMultiRow && rect.r1 === 0) {
+    setToast("err", "1행 위에는 복사할 칸이 없습니다. 여러 행을 드래그한 뒤 Ctrl+D를 누르세요.");
+    return;
+  }
+
+  pushUndoSnapshot(active, isMultiRow ? "아래로 채우기 (Ctrl+D)" : "위 칸 값 채우기 (Ctrl+D)");
+  let filled = 0;
+
+  if (isMultiRow) {
+    for (let c = rect.c1; c <= rect.c2; c++) {
+      const srcCell = findCellCovering(active.cells, rect.r1, c);
+      const srcText = srcCell?.text ?? "";
+      for (let r = rect.r1 + 1; r <= rect.r2; r++) {
+        const existing = findCellCovering(active.cells, r, c);
+        if (existing) {
+          if (existing.row === r && existing.col === c) {
+            existing.text = srcText;
+            existing.edited = srcText !== (existing.original_text ?? "");
+            existing.confirmed = false;
+            existing.needs_review = false;
+            existing.exclude_from_training = true;
+            filled++;
+          }
+        } else {
+          const sameRowHeader = active.cells.some((x) => x.row === r && x.cell_type === "header");
+          const created = makeManualCell(r, c, sameRowHeader ? "header" : "number");
+          created.text = srcText;
+          created.edited = srcText !== "";
+          active.cells.push(created);
+          filled++;
+        }
+      }
+    }
+  } else {
+    for (let c = rect.c1; c <= rect.c2; c++) {
+      const srcCell = findCellCovering(active.cells, rect.r1 - 1, c);
+      const srcText = srcCell?.text ?? "";
+      const existing = findCellCovering(active.cells, rect.r1, c);
+      if (existing) {
+        if (existing.row === rect.r1 && existing.col === c) {
+          existing.text = srcText;
+          existing.edited = srcText !== (existing.original_text ?? "");
+          existing.confirmed = false;
+          existing.needs_review = false;
+          existing.exclude_from_training = true;
+          filled++;
+        }
+      } else {
+        const sameRowHeader = active.cells.some((x) => x.row === rect.r1 && x.cell_type === "header");
+        const created = makeManualCell(rect.r1, c, sameRowHeader ? "header" : "number");
+        created.text = srcText;
+        created.edited = srcText !== "";
+        active.cells.push(created);
+        filled++;
+      }
+    }
+  }
+
+  sortActiveCells(active);
+  state.toast = { type: "ok", text: `아래로 채우기 완료 (${filled}칸 · AI 학습 자동 제외)` };
+  scheduleAutoSync();
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function parseClipboardGrid(raw: string): string[][] {
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (normalized[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' && cur.length === 0) {
+      inQuotes = true;
+    } else if (ch === "\t") {
+      row.push(cur);
+      cur = "";
+    } else if (ch === "\n") {
+      row.push(cur);
+      rows.push(row);
+      row = [];
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  row.push(cur);
+  rows.push(row);
+
+  // Strip Excel's single trailing newline row
+  if (rows.length > 1) {
+    const last = rows[rows.length - 1];
+    if (last.length === 1 && last[0] === "") {
+      rows.pop();
+    }
+  }
+  return rows;
+}
+
+function pasteGridAtSelection(rawText: string): boolean {
+  const active = getActiveItem();
+  if (!active?.result) return false;
+  const matrix = parseClipboardGrid(rawText);
+  if (matrix.length === 0) return false;
+  const pasteRows = matrix.length;
+  const pasteCols = Math.max(...matrix.map((r) => r.length));
+  if (pasteCols === 0) return false;
+
+  const selRange = active.selectedRange;
+  const hasMultiRange = Boolean(selRange && isMergeableRect(active, selRange));
+
+  // Single-value paste across a multi-cell range fills every selected cell
+  if (pasteRows === 1 && pasteCols === 1 && hasMultiRange && selRange) {
+    const val = matrix[0][0];
+    pushUndoSnapshot(active, "선택 영역 일괄 붙여넣기");
+    let applied = 0;
+    for (let r = selRange.r1; r <= selRange.r2; r++) {
+      for (let c = selRange.c1; c <= selRange.c2; c++) {
+        const existing = findCellCovering(active.cells, r, c);
+        if (existing) {
+          if (existing.row === r && existing.col === c) {
+            existing.text = val;
+            existing.edited = val !== (existing.original_text ?? "");
+            existing.confirmed = false;
+            existing.needs_review = false;
+            existing.exclude_from_training = true;
+            applied++;
+          }
+        } else {
+          const sameRowHeader = active.cells.some((x) => x.row === r && x.cell_type === "header");
+          const created = makeManualCell(r, c, sameRowHeader ? "header" : "number");
+          created.text = val;
+          created.edited = val !== "";
+          active.cells.push(created);
+          applied++;
+        }
+      }
+    }
+    sortActiveCells(active);
+    state.toast = { type: "ok", text: `선택한 ${applied}칸에 붙여넣었습니다. (AI 학습 제외)` };
+    scheduleAutoSync();
+    renderPreservingScroll();
+    return true;
+  }
+
+  const anchor = selRange ?? getActiveAnchorRect(active);
+  const startR = anchor?.r1 ?? 0;
+  const startC = anchor?.c1 ?? 0;
+  const maxR = Math.min(500, startR + pasteRows);
+  const maxC = Math.min(100, startC + pasteCols);
+
+  pushUndoSnapshot(active, `엑셀 붙여넣기 (${pasteRows}×${pasteCols})`);
+  if (maxR > active.result.rows) active.result.rows = maxR;
+  if (maxC > active.result.cols) active.result.cols = maxC;
+
+  let applied = 0;
+  for (let dr = 0; dr < pasteRows; dr++) {
+    const tr = startR + dr;
+    if (tr >= 500) break;
+    const line = matrix[dr];
+    for (let dc = 0; dc < line.length; dc++) {
+      const tc = startC + dc;
+      if (tc >= 100) break;
+      const val = line[dc];
+      const existing = findCellCovering(active.cells, tr, tc);
+      if (existing) {
+        if (existing.row === tr && existing.col === tc) {
+          existing.text = val;
+          existing.edited = val !== (existing.original_text ?? "");
+          existing.confirmed = false;
+          existing.needs_review = false;
+          existing.exclude_from_training = true;
+          applied++;
+        }
+      } else {
+        const sameRowHeader = active.cells.some((x) => x.row === tr && x.cell_type === "header");
+        const created = makeManualCell(tr, tc, sameRowHeader ? "header" : "number");
+        created.text = val;
+        created.edited = val !== "";
+        active.cells.push(created);
+        applied++;
+      }
+    }
+  }
+
+  sortActiveCells(active);
+  const topLeftCell = findCellCovering(active.cells, startR, startC);
+  if (topLeftCell) active.selectedCellId = topLeftCell.cell_id;
+  const pastedRect = expandRectToFullCells(
+    active.cells,
+    { r1: startR, c1: startC, r2: Math.max(startR, maxR - 1), c2: Math.max(startC, maxC - 1) },
+    active.result.rows,
+    active.result.cols
+  );
+  active.selectedRange = isMergeableRect(active, pastedRect) ? pastedRect : null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  state.toast = {
+    type: "ok",
+    text: `엑셀 범위 ${pasteRows}×${pasteCols} (${applied}칸)을 붙여넣었습니다. (AI 학습 제외)`,
+  };
+  scheduleAutoSync();
+  renderPreservingScroll();
+  return true;
+}
+
+function detectHeaderRowCount(active: BatchItem): number {
+  if (!active.result || active.result.rows === 0) return 0;
+  let count = 0;
+  const limit = Math.min(5, active.result.rows);
+  for (let r = 0; r < limit; r++) {
+    const rowCells = active.cells.filter((c) => c.row <= r && c.row + Math.max(1, c.row_span ?? 1) > r);
+    const hasHeader = rowCells.some((c) => c.cell_type === "header");
+    if (hasHeader) {
+      count = r + 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+function saveCurrentHeaderTemplate(rawName: string, rawHeaderRows: number): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const name = rawName.trim() || `${active.sheetTitle || "연구실"} 양식 (${active.result.cols}열)`;
+  const headerRows = Math.max(1, Math.min(active.result.rows, Math.min(5, Math.floor(rawHeaderRows))));
+  const headerCells: HeaderTemplateCell[] = active.cells
+    .filter((c) => c.row < headerRows)
+    .map((c) => ({
+      row: c.row,
+      col: c.col,
+      row_span: Math.max(1, Math.min(headerRows - c.row, c.row_span ?? 1)),
+      col_span: Math.max(1, c.col_span ?? 1),
+      text: c.text,
+    }));
+
+  const tpl: HeaderTemplate = {
+    id: `tpl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    headerRows,
+    cols: active.result.cols,
+    cells: headerCells,
+    createdAt: new Date().toISOString(),
+  };
+
+  state.headerTemplates = [tpl, ...state.headerTemplates].slice(0, 30);
+  state.selectedTemplateId = tpl.id;
+  state.showTemplateSaveBox = false;
+  persistHeaderTemplates(state.headerTemplates);
+  setToast("ok", `헤더 양식 '${name}' (${headerRows}행 × ${tpl.cols}열)을 저장했습니다.`);
+}
+
+function applyHeaderTemplate(templateId: string): void {
+  const active = getActiveItem();
+  const tpl = state.headerTemplates.find((t) => t.id === templateId);
+  if (!active?.result || !tpl) return;
+
+  let oldHeaderRows = detectHeaderRowCount(active);
+  if (oldHeaderRows === 0 && active.result.rows > 0) {
+    // Replace row 0 if it looks like non-numeric header text; otherwise insert above numeric data
+    const row0Cells = active.cells.filter((c) => c.row === 0 && c.text.trim() !== "");
+    const nonNumeric = row0Cells.filter((c) => !ALLOWED_REGEX.test(c.text.trim())).length;
+    if (row0Cells.length > 0 && nonNumeric >= Math.ceil(row0Cells.length / 2)) {
+      oldHeaderRows = 1;
+    }
+  }
+
+  pushUndoSnapshot(active, `헤더 양식 적용: ${tpl.name}`);
+  const rowDelta = tpl.headerRows - oldHeaderRows;
+  const keptDataCells: CellResult[] = [];
+  for (const cell of active.cells) {
+    if (cell.row >= oldHeaderRows) {
+      cell.row += rowDelta;
+      keptDataCells.push(cell);
+    }
+  }
+
+  const newHeaderCells: CellResult[] = tpl.cells.map((tc) => ({
+    ...makeManualCell(tc.row, tc.col, "header"),
+    row_span: Math.max(1, tc.row_span),
+    col_span: Math.max(1, tc.col_span),
+    text: tc.text,
+    original_text: tc.text,
+    review_reason: "header_template",
+  }));
+
+  active.result.rows = Math.max(tpl.headerRows, active.result.rows + rowDelta);
+  active.result.cols = Math.max(active.result.cols, tpl.cols);
+  active.cells = [...newHeaderCells, ...keptDataCells];
+  sortActiveCells(active);
+  const firstData = active.cells.find((c) => c.row >= tpl.headerRows) ?? active.cells[0] ?? null;
+  active.selectedCellId = firstData?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  state.toast = {
+    type: "ok",
+    text: `양식 '${tpl.name}' (${tpl.headerRows}행 × ${tpl.cols}열)을 헤더에 적용했습니다.`,
+  };
+  renderPreservingScroll(active.selectedCellId ?? undefined);
+}
+
+function deleteHeaderTemplate(templateId: string): void {
+  const idx = state.headerTemplates.findIndex((t) => t.id === templateId);
+  if (idx < 0) return;
+  const removed = state.headerTemplates[idx];
+  state.headerTemplates = state.headerTemplates.filter((t) => t.id !== templateId);
+  state.selectedTemplateId = state.headerTemplates[0]?.id ?? "";
+  persistHeaderTemplates(state.headerTemplates);
+  setToast("ok", `헤더 양식 '${removed.name}'을(를) 삭제했습니다.`);
+}
+
 function closeTableContextMenu(): void {
   document.getElementById("table-ctx-menu")?.remove();
 }
@@ -1577,7 +2287,7 @@ function closeTableContextMenu(): void {
 function openTableContextMenu(
   clientX: number,
   clientY: number,
-  items: Array<{ label: string; disabled?: boolean; action?: () => void; divider?: boolean }>
+  items: Array<{ label: string; disabled?: boolean; danger?: boolean; action?: () => void; divider?: boolean }>
 ): void {
   closeTableContextMenu();
   const menu = document.createElement("div");
@@ -1594,7 +2304,7 @@ function openTableContextMenu(
     }
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "table-ctx-item";
+    btn.className = `table-ctx-item${item.danger ? " is-danger" : ""}`;
     btn.setAttribute("role", "menuitem");
     btn.textContent = item.label;
     if (item.disabled) {
@@ -1621,6 +2331,7 @@ function deleteManualCell(cellId: string): void {
   if (!active?.result) return;
   const idx = active.cells.findIndex((x) => x.cell_id === cellId);
   if (idx < 0 || !active.cells[idx].is_manual) return;
+  pushUndoSnapshot(active, "직접 만든 칸 삭제");
   active.cells.splice(idx, 1);
   sortActiveCells(active);
   active.selectedCellId = active.cells[Math.max(0, idx - 1)]?.cell_id ?? null;
@@ -1635,6 +2346,7 @@ function confirmAllRemainingReviewCells(): void {
   if (!active) return;
   const pending = active.cells.filter((c) => isCellPendingReview(c));
   if (pending.length === 0) return;
+  pushUndoSnapshot(active, `남은 셀 모두 맞음 (${pending.length}건)`);
   for (const c of pending) c.confirmed = true;
   scheduleAutoSync();
   setToast("ok", `남은 ${pending.length}건의 셀을 모두 '맞음'으로 확인했습니다.`);
@@ -1703,6 +2415,10 @@ function updateFocusStrip(): void {
     canMergeSelectedRange && selRange
       ? `<div class="focus-actions">
            <button type="button" class="btn btn-primary btn-xs w-full" id="btn-focus-merge-range" title="선택한 영역을 하나의 칸으로 합치기">⊟ 선택 영역 합치기 (${selRange.r2 - selRange.r1 + 1}×${selRange.c2 - selRange.c1 + 1})</button>
+         </div>
+         <div class="focus-actions">
+           <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-focus-fill-down" title="첫 행 값으로 아래 선택 칸 모두 채우기 (Ctrl+D)">↓ 아래로 채우기</button>
+           <button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-focus-clear-range" title="선택 영역 값 한 번에 비우기 (Delete)">⌫ 영역 비우기</button>
          </div>`
       : "";
 
@@ -1786,6 +2502,8 @@ function updateFocusStrip(): void {
   document.getElementById("btn-focus-merge-range")?.addEventListener("click", () => {
     if (active.selectedRange) mergeCellRange(active.selectedRange);
   });
+  document.getElementById("btn-focus-fill-down")?.addEventListener("click", fillDownSelection);
+  document.getElementById("btn-focus-clear-range")?.addEventListener("click", clearSelectedRange);
   document.getElementById("btn-focus-merge-right")?.addEventListener("click", () => mergeCellWithNeighbor(sel.cell_id, "right"));
   document.getElementById("btn-focus-merge-down")?.addEventListener("click", () => mergeCellWithNeighbor(sel.cell_id, "down"));
   document.getElementById("btn-focus-split-cell")?.addEventListener("click", () => splitMergedCell(sel.cell_id));
@@ -1942,10 +2660,18 @@ async function handleDownloadSingleExcel(): Promise<void> {
       metadataLines: active.metadataLines,
       detectedDate: active.result.detected_date,
       includeAxisHeaders: isStrictNumericMode() ? true : false,
+      includeSummaryRows: state.layout.includeSummaryRows,
       cells: active.cells,
     });
-    trackEvent("excel_export", { export_type: "single", sheet_count: 1 });
-    state.toast = { type: "ok", text: `${stem}_result.xlsx 파일을 다운로드했습니다.` };
+    trackEvent("excel_export", {
+      export_type: "single",
+      sheet_count: 1,
+      include_summary_rows: state.layout.includeSummaryRows,
+    });
+    state.toast = {
+      type: "ok",
+      text: `${stem}_result.xlsx 파일을 다운로드했습니다.${state.layout.includeSummaryRows ? " (평균·표준편차 포함)" : ""}`,
+    };
   } catch (err) {
     state.toast = { type: "err", text: err instanceof Error ? err.message : "엑셀 생성에 실패했습니다." };
   } finally {
@@ -1978,13 +2704,18 @@ async function handleDownloadBatchExcel(): Promise<void> {
         metadataLines: item.metadataLines,
         detectedDate: item.result!.detected_date,
         includeAxisHeaders: isStrictNumericMode() ? true : false,
+        includeSummaryRows: state.layout.includeSummaryRows,
         cells: item.cells,
       })),
     });
-    trackEvent("excel_export", { export_type: "batch", sheet_count: doneItems.length });
+    trackEvent("excel_export", {
+      export_type: "batch",
+      sheet_count: doneItems.length,
+      include_summary_rows: state.layout.includeSummaryRows,
+    });
     state.toast = {
       type: "ok",
-      text: `${doneItems.length}장 통합 엑셀(${fname}, 시트 ${doneItems.length}개)을 다운로드했습니다.`,
+      text: `${doneItems.length}장 통합 엑셀(${fname}, 시트 ${doneItems.length}개)을 다운로드했습니다.${state.layout.includeSummaryRows ? " (평균·표준편차 포함)" : ""}`,
     };
   } catch (err) {
     state.toast = { type: "err", text: err instanceof Error ? err.message : "통합 엑셀 생성에 실패했습니다." };
@@ -2223,6 +2954,10 @@ function renderLeftSidebar(active: BatchItem | null): string {
 
           <div class="sb-section">
             <div class="sb-sec-title">엑셀 내보내기</div>
+            <label class="export-opt-toggle" title="각 시트 맨 아래에 숫자 열별 평균(=AVERAGE)·표준편차(=STDEV) 엑셀 수식 행을 자동 추가합니다">
+              <input type="checkbox" id="chk-excel-summary" ${state.layout.includeSummaryRows ? "checked" : ""} />
+              <span>요약 행 추가 (평균·표준편차)</span>
+            </label>
             ${
               doneCount > 1
                 ? `<button type="button" class="btn btn-success btn-xs w-full" id="btn-export-batch" ${state.exporting ? "disabled" : ""}>
@@ -2339,6 +3074,55 @@ function renderRightSidebar(active: BatchItem | null): string {
             }
           </div>
 
+          <div class="sb-section" id="header-template-section">
+            <div class="sb-sec-head">
+              <span class="sb-sec-title">헤더 양식 템플릿</span>
+              <button type="button" class="link-btn" id="btn-open-save-tpl">${state.showTemplateSaveBox ? "닫기" : "+ 현재 저장"}</button>
+            </div>
+            ${
+              state.showTemplateSaveBox
+                ? (() => {
+                    const detectedHdr = Math.max(1, detectHeaderRowCount(active));
+                    const defaultName = `${active.sheetTitle || "연구실"} (${res.cols}열)`;
+                    return `
+                    <div class="tpl-save-box">
+                      <input type="text" id="tpl-name-input" class="sheet-title-input" maxlength="40" placeholder="양식 이름 (예: 사과 품질조사)" value="${esc(defaultName)}" />
+                      <div class="sb-btn-row">
+                        <select id="tpl-rows-select" class="tpl-select" aria-label="저장할 상단 헤더 행 수">
+                          ${[1, 2, 3, 4]
+                            .filter((n) => n <= res.rows)
+                            .map((n) => `<option value="${n}" ${n === detectedHdr ? "selected" : ""}>상단 ${n}행</option>`)
+                            .join("")}
+                        </select>
+                        <button type="button" class="btn btn-primary btn-xs" id="btn-confirm-save-tpl">저장</button>
+                        <button type="button" class="btn btn-ghost btn-xs" id="btn-cancel-save-tpl">취소</button>
+                      </div>
+                    </div>`;
+                  })()
+                : ""
+            }
+            ${
+              state.headerTemplates.length > 0
+                ? `<div class="tpl-apply-row">
+                     <select id="tpl-select" class="tpl-select flex-1" aria-label="저장된 헤더 양식 선택">
+                       ${state.headerTemplates
+                         .map(
+                           (t) =>
+                             `<option value="${esc(t.id)}" ${t.id === state.selectedTemplateId ? "selected" : ""}>${esc(t.name)} (${t.headerRows}×${t.cols})</option>`
+                         )
+                         .join("")}
+                     </select>
+                   </div>
+                   <div class="sb-btn-row">
+                     <button type="button" class="btn btn-primary btn-xs flex-1" id="btn-apply-tpl" title="선택한 양식의 헤더 행을 현재 표 상단에 덮어씌웁니다">양식 적용</button>
+                     <button type="button" class="btn btn-ghost btn-xs" id="btn-delete-tpl" title="선택한 헤더 양식 삭제">삭제</button>
+                   </div>`
+                : !state.showTemplateSaveBox
+                  ? `<div class="empty-hint">자주 쓰는 표의 1~2행 헤더를 저장해 다른 사진에 1클릭으로 덮어쓸 수 있습니다.</div>`
+                  : ""
+            }
+          </div>
+
           ${
             allEdited.length > 0
               ? `
@@ -2366,7 +3150,8 @@ function renderRightSidebar(active: BatchItem | null): string {
             <div><span class="lg-dot lg-ok"></span> 초록 칸 = 맞음 확인됨</div>
             <div><span class="lg-dot lg-edit"></span> 파란 칸 = 수정됨</div>
             <div><span class="lg-dot lg-ditto"></span> 보라 ↓ = 화살표 자동 채움 (학습 제외)</div>
-            <div class="mono" style="margin-top:4px;color:var(--muted)">Enter 이동 · Ctrl+Enter 맞음</div>
+            <div class="mono" style="margin-top:4px;color:var(--muted)">Ctrl+Z/Y 되돌리기 · Ctrl+D 채우기 · Ctrl+V 붙여넣기</div>
+            <div class="mono" style="color:var(--muted)">Enter 이동 · Ctrl+Enter 맞음 · Del 범위 비우기</div>
           </div>
         `
             : ""
@@ -2607,15 +3392,21 @@ function renderCenterStage(active: BatchItem | null): string {
       ? "is-accent"
       : "";
   const mergeBtnLabel = active.mergePickMode
-    ? "✕ 합치기 취소"
+    ? "✕ 취소"
     : mergeableRange
-      ? `⊟ 칸 합치기 (${mergeRangeRSpan}×${mergeRangeCSpan})`
-      : "⊟ 칸 합치기";
+      ? `⊟ 합치기 (${mergeRangeRSpan}×${mergeRangeCSpan})`
+      : "⊟ 합치기";
   const editTipText = active.mergePickMode
     ? "합칠 마지막 칸을 클릭하세요 · 드래그·Shift+클릭도 가능 (Esc 취소)"
     : mergeableRange
-      ? `${mergeRangeRSpan}×${mergeRangeCSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`
-      : "드래그·Shift+클릭 합치기 · 행/열 번호 hover(+)·우클릭 사이 삽입";
+      ? `${mergeRangeRSpan}×${mergeRangeCSpan} 선택 · 합치기 / Del 비우기 / Ctrl+D 채우기`
+      : "Ctrl+Z 되돌리기 · Ctrl+D 채우기 · Ctrl+V 붙여넣기 · 우클릭 메뉴";
+  const canUndo = active.undoStack.length > 0;
+  const canRedo = active.redoStack.length > 0;
+  const canDelRow = res.rows > 1;
+  const canDelCol = res.cols > 1;
+  const lastUndoLbl = canUndo ? active.undoStack[active.undoStack.length - 1].label : "";
+  const lastRedoLbl = canRedo ? active.redoStack[active.redoStack.length - 1].label : "";
 
   return `
     <div class="split-workspace" id="split-workspace">
@@ -2648,18 +3439,26 @@ function renderCenterStage(active: BatchItem | null): string {
       <section class="bottom-table-pane" id="bottom-table-pane">
         <div class="table-edit-bar ${active.mergePickMode ? "is-merge-picking" : ""}" id="table-edit-bar">
           <div class="table-edit-tools">
+            <button type="button" class="tbl-tool-btn tbl-tool-icon" id="btn-undo" ${canUndo ? "" : "disabled"} title="${canUndo ? `실행 취소: ${esc(lastUndoLbl)} (Ctrl+Z)` : "실행 취소 (Ctrl+Z)"}" aria-label="실행 취소">↶</button>
+            <button type="button" class="tbl-tool-btn tbl-tool-icon" id="btn-redo" ${canRedo ? "" : "disabled"} title="${canRedo ? `다시 실행: ${esc(lastRedoLbl)} (Ctrl+Y)` : "다시 실행 (Ctrl+Y)"}" aria-label="다시 실행">↷</button>
+            <span class="tbl-tool-sep" aria-hidden="true"></span>
             ${
               missingSlotCount > 0
-                ? `<button type="button" class="tbl-tool-btn is-accent" id="btn-fill-missing-slots" title="인식이 누락된 빈 칸들을 한 번에 모두 입력 가능하게 생성">+ 누락 칸 모두 생성 (${missingSlotCount})</button>`
+                ? `<button type="button" class="tbl-tool-btn is-accent" id="btn-fill-missing-slots" title="인식이 누락된 빈 칸들을 한 번에 모두 입력 가능하게 생성">+ 누락칸 (${missingSlotCount})</button>`
                 : ""
             }
             <button type="button" class="tbl-tool-btn ${mergeBtnCls}" id="btn-merge-cell" ${active.mergePickMode || mergeableRange || canStartMerge ? "" : "disabled"} title="여러 칸을 드래그하거나 Shift+클릭해 합치기 (1칸 선택 후 누르면 합칠 끝 칸 선택)">${mergeBtnLabel}</button>
-            <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 칸 나누기 (${selRSpan}×${selCSpan})` : "⊞ 칸 나누기"}</button>
+            <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 나누기 (${selRSpan}×${selCSpan})` : "⊞ 나누기"}</button>
             <span class="tbl-tool-sep" aria-hidden="true"></span>
             <button type="button" class="tbl-tool-btn" id="btn-ins-row-above" title="선택 칸 바로 위에 새 행 삽입">↑ 위 행</button>
             <button type="button" class="tbl-tool-btn" id="btn-ins-row-below" title="선택 칸 바로 아래에 새 행 삽입">↓ 아래 행</button>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-col-left" title="선택 칸 바로 왼쪽에 새 열 삽입">← 왼쪽 열</button>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-col-right" title="선택 칸 바로 오른쪽에 새 열 삽입">→ 오른쪽 열</button>
+            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-row" ${canDelRow ? "" : "disabled"} title="선택한 행 통째 삭제">− 행</button>
+            <span class="tbl-tool-sep" aria-hidden="true"></span>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-left" title="선택 칸 바로 왼쪽에 새 열 삽입">← 왼 열</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-right" title="선택 칸 바로 오른쪽에 새 열 삽입">→ 오른 열</button>
+            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-col" ${canDelCol ? "" : "disabled"} title="선택한 열 통째 삭제">− 열</button>
+            <span class="tbl-tool-sep" aria-hidden="true"></span>
+            <button type="button" class="tbl-tool-btn" id="btn-fill-down" title="선택 영역의 첫 행 값(또는 위 칸 값)으로 아래로 채우기 (Ctrl+D)">↓ 채우기</button>
           </div>
           <span class="table-edit-tip ${active.mergePickMode || mergeableRange ? "is-highlight" : ""}" id="table-edit-tip">${editTipText}</span>
         </div>
@@ -3109,7 +3908,50 @@ function bindEvents(): void {
   document.getElementById("btn-copy-tsv")?.addEventListener("click", () => void copyCurrentTable());
   document.getElementById("btn-export-single")?.addEventListener("click", () => void handleDownloadSingleExcel());
   document.getElementById("btn-export-batch")?.addEventListener("click", () => void handleDownloadBatchExcel());
+  document.getElementById("chk-excel-summary")?.addEventListener("change", (e) => {
+    state.layout.includeSummaryRows = (e.target as HTMLInputElement).checked;
+    persistLayoutPrefs();
+  });
 
+  document.getElementById("btn-open-save-tpl")?.addEventListener("click", () => {
+    state.showTemplateSaveBox = !state.showTemplateSaveBox;
+    render();
+    if (state.showTemplateSaveBox) {
+      const nameIn = document.getElementById("tpl-name-input") as HTMLInputElement | null;
+      nameIn?.focus();
+      nameIn?.select();
+    }
+  });
+  document.getElementById("btn-cancel-save-tpl")?.addEventListener("click", () => {
+    state.showTemplateSaveBox = false;
+    render();
+  });
+  const submitTemplateSave = () => {
+    const nameIn = document.getElementById("tpl-name-input") as HTMLInputElement | null;
+    const rowsSel = document.getElementById("tpl-rows-select") as HTMLSelectElement | null;
+    saveCurrentHeaderTemplate(nameIn?.value ?? "", Number(rowsSel?.value ?? 1));
+  };
+  document.getElementById("btn-confirm-save-tpl")?.addEventListener("click", submitTemplateSave);
+  document.getElementById("tpl-name-input")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") {
+      e.preventDefault();
+      submitTemplateSave();
+    }
+  });
+  document.getElementById("tpl-select")?.addEventListener("change", (e) => {
+    state.selectedTemplateId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btn-apply-tpl")?.addEventListener("click", () => {
+    const sel = (document.getElementById("tpl-select") as HTMLSelectElement | null)?.value || state.selectedTemplateId;
+    if (sel) applyHeaderTemplate(sel);
+  });
+  document.getElementById("btn-delete-tpl")?.addEventListener("click", () => {
+    const sel = (document.getElementById("tpl-select") as HTMLSelectElement | null)?.value || state.selectedTemplateId;
+    if (sel) deleteHeaderTemplate(sel);
+  });
+
+  document.getElementById("btn-undo")?.addEventListener("click", undoTableChange);
+  document.getElementById("btn-redo")?.addEventListener("click", redoTableChange);
   document.getElementById("btn-fill-missing-slots")?.addEventListener("click", fillAllMissingSlots);
   document.getElementById("btn-merge-cell")?.addEventListener("click", handleMergeToolbarClick);
   document.getElementById("btn-split-cell")?.addEventListener("click", () => {
@@ -3118,8 +3960,11 @@ function bindEvents(): void {
   });
   document.getElementById("btn-ins-row-above")?.addEventListener("click", () => insertRowRelative("above"));
   document.getElementById("btn-ins-row-below")?.addEventListener("click", () => insertRowRelative("below"));
+  document.getElementById("btn-del-row")?.addEventListener("click", deleteSelectedRows);
   document.getElementById("btn-ins-col-left")?.addEventListener("click", () => insertColRelative("left"));
   document.getElementById("btn-ins-col-right")?.addEventListener("click", () => insertColRelative("right"));
+  document.getElementById("btn-del-col")?.addEventListener("click", deleteSelectedCols);
+  document.getElementById("btn-fill-down")?.addEventListener("click", fillDownSelection);
 
   document.querySelectorAll<HTMLButtonElement>("[data-insert-row]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -3270,6 +4115,13 @@ function bindEvents(): void {
         openTableContextMenu(e.clientX, e.clientY, [
           { label: `↑ ${r + 1}행 위에 행 삽입`, action: () => insertRowAt(r) },
           { label: `↓ ${r + 1}행 아래에 행 삽입`, action: () => insertRowAt(r + 1) },
+          { label: "", divider: true },
+          {
+            label: `✕ ${r + 1}행 삭제`,
+            danger: true,
+            disabled: active.result.rows <= 1,
+            action: () => deleteRowRange(r, r),
+          },
         ]);
         return;
       }
@@ -3282,6 +4134,13 @@ function bindEvents(): void {
         openTableContextMenu(e.clientX, e.clientY, [
           { label: `← ${c + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(c) },
           { label: `→ ${c + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(c + 1) },
+          { label: "", divider: true },
+          {
+            label: `✕ ${c + 1}열 삭제`,
+            danger: true,
+            disabled: active.result.cols <= 1,
+            action: () => deleteColRange(c, c),
+          },
         ]);
         return;
       }
@@ -3310,12 +4169,32 @@ function bindEvents(): void {
       const rSpan = Math.max(1, clickedCell?.row_span ?? 1);
       const cSpan = Math.max(1, clickedCell?.col_span ?? 1);
       const canSplit = Boolean(clickedCell && (rSpan > 1 || cSpan > 1));
+      const rowDelCount = effectiveRect.r2 - effectiveRect.r1 + 1;
+      const colDelCount = effectiveRect.c2 - effectiveRect.c1 + 1;
+      const rowDelLabel =
+        rowDelCount > 1
+          ? `✕ ${effectiveRect.r1 + 1}~${effectiveRect.r2 + 1}행 삭제 (${rowDelCount}행)`
+          : `✕ ${effectiveRect.r1 + 1}행 삭제`;
+      const colDelLabel =
+        colDelCount > 1
+          ? `✕ ${effectiveRect.c1 + 1}~${effectiveRect.c2 + 1}열 삭제 (${colDelCount}열)`
+          : `✕ ${effectiveRect.c1 + 1}열 삭제`;
 
       openTableContextMenu(e.clientX, e.clientY, [
         { label: `↑ ${effectiveRect.r1 + 1}행 위에 행 삽입`, action: () => insertRowAt(effectiveRect.r1) },
         { label: `↓ ${effectiveRect.r2 + 1}행 아래에 행 삽입`, action: () => insertRowAt(effectiveRect.r2 + 1) },
         { label: `← ${effectiveRect.c1 + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c1) },
         { label: `→ ${effectiveRect.c2 + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c2 + 1) },
+        { label: "", divider: true },
+        {
+          label: "↓ 아래로 채우기 (Ctrl+D)",
+          disabled: effectiveRect.r2 === effectiveRect.r1 && effectiveRect.r1 === 0,
+          action: fillDownSelection,
+        },
+        {
+          label: rangeMergeable ? "⌫ 선택 영역 비우기 (Del)" : "⌫ 이 칸 비우기",
+          action: clearSelectedRange,
+        },
         { label: "", divider: true },
         rangeMergeable && active.selectedRange
           ? {
@@ -3340,6 +4219,19 @@ function bindEvents(): void {
           action: () => {
             if (clickedCell) splitMergedCell(clickedCell.cell_id);
           },
+        },
+        { label: "", divider: true },
+        {
+          label: rowDelLabel,
+          danger: true,
+          disabled: active.result.rows - rowDelCount < 1,
+          action: () => deleteRowRange(effectiveRect.r1, effectiveRect.r2),
+        },
+        {
+          label: colDelLabel,
+          danger: true,
+          disabled: active.result.cols - colDelCount < 1,
+          action: () => deleteColRange(effectiveRect.c1, effectiveRect.c2),
         },
       ]);
     });
@@ -3381,6 +4273,12 @@ function bindEvents(): void {
       const active = getActiveItem();
       const cell = active?.cells.find((x) => x.cell_id === id);
       if (!cell || !active) return;
+      const now = Date.now();
+      if (lastTypedUndoCellId !== id || now - lastTypedUndoAt > 1800) {
+        pushUndoSnapshot(active, `${cell.row + 1}행 ${cell.col + 1}열 수정`, false);
+        lastTypedUndoCellId = id;
+      }
+      lastTypedUndoAt = now;
       const orig = cell.original_text ?? cell.text;
       cell.text = inp.value;
       cell.edited = inp.value !== orig;
@@ -3400,6 +4298,7 @@ function bindEvents(): void {
         }
       }
       syncCellVisual(cell);
+      syncUndoRedoButtons();
     });
   });
 
@@ -3463,10 +4362,42 @@ setAuthExpiredHandler(() => {
   render();
 });
 
-// Global Ctrl+V image paste appends directly to the batch
+function isNonTableFormControl(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.hasAttribute("data-edit-cell")) return false;
+  return (
+    el.tagName === "INPUT" ||
+    el.tagName === "TEXTAREA" ||
+    el.tagName === "SELECT" ||
+    (el as HTMLElement).isContentEditable
+  );
+}
+
+// Global Ctrl+V: multi-cell Excel TSV paste into table OR image paste into batch
 window.addEventListener("paste", (e) => {
   if (!state.authenticated) return;
-  if (document.activeElement?.tagName === "INPUT" || document.activeElement?.tagName === "TEXTAREA") return;
+  const activeEl = document.activeElement;
+  if (isNonTableFormControl(activeEl)) return;
+
+  const active = getActiveItem();
+  const plainText = e.clipboardData?.getData("text/plain") ?? "";
+  const hasMultiCellText = plainText.includes("\t") || plainText.includes("\n");
+  const hasMultiRange = Boolean(active?.selectedRange && isMergeableRect(active, active.selectedRange));
+  const inTableContext = Boolean(
+    active?.result &&
+      (activeEl?.hasAttribute("data-edit-cell") ||
+        activeEl?.closest("#bottom-table-pane") ||
+        activeEl === document.body ||
+        hasMultiRange)
+  );
+
+  if (inTableContext && plainText.length > 0 && (hasMultiCellText || hasMultiRange)) {
+    e.preventDefault();
+    pasteGridAtSelection(plainText);
+    return;
+  }
+
+  if (activeEl?.tagName === "INPUT" || activeEl?.tagName === "TEXTAREA") return;
   const items = e.clipboardData?.items;
   if (!items) return;
   const files: File[] = [];
@@ -3506,16 +4437,63 @@ window.addEventListener("resize", closeTableContextMenu);
 window.addEventListener("blur", closeTableContextMenu);
 
 window.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
-  closeTableContextMenu();
+  if (!state.authenticated) return;
   const active = getActiveItem();
-  if (!active) return;
-  if (active.mergePickMode || active.selectedRange) {
-    active.mergePickMode = false;
-    active.selectedRange = null;
-    mergeHoverRect = null;
-    updateRangeSelectionVisual();
-    updateFocusStrip();
+  const activeEl = document.activeElement;
+
+  if (e.key === "Escape") {
+    closeTableContextMenu();
+    if (state.showTemplateSaveBox) {
+      state.showTemplateSaveBox = false;
+      render();
+      return;
+    }
+    if (!active) return;
+    if (active.mergePickMode || active.selectedRange) {
+      active.mergePickMode = false;
+      active.selectedRange = null;
+      mergeHoverRect = null;
+      updateRangeSelectionVisual();
+      updateFocusStrip();
+    }
+    return;
+  }
+
+  if (!active?.result || isNonTableFormControl(activeEl)) return;
+
+  const mod = e.ctrlKey || e.metaKey;
+  const lowerKey = e.key.toLowerCase();
+
+  // Ctrl+Z / Cmd+Z (Undo) & Ctrl+Shift+Z / Ctrl+Y (Redo) — works in both EN & Korean IME via e.code
+  if (mod && !e.altKey && (e.code === "KeyZ" || lowerKey === "z")) {
+    e.preventDefault();
+    if (e.shiftKey) redoTableChange();
+    else undoTableChange();
+    return;
+  }
+  if (mod && !e.altKey && !e.shiftKey && (e.code === "KeyY" || lowerKey === "y")) {
+    e.preventDefault();
+    redoTableChange();
+    return;
+  }
+
+  // Ctrl+D: Fill Down (Excel style)
+  if (mod && !e.altKey && !e.shiftKey && (e.code === "KeyD" || lowerKey === "d")) {
+    e.preventDefault();
+    fillDownSelection();
+    return;
+  }
+
+  // Delete / Backspace on a multi-cell range selection clears all cells in range
+  if (
+    !mod &&
+    !e.altKey &&
+    (e.key === "Delete" || e.key === "Backspace") &&
+    active.selectedRange &&
+    isMergeableRect(active, active.selectedRange)
+  ) {
+    e.preventDefault();
+    clearSelectedRange();
   }
 });
 

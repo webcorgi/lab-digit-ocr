@@ -24,14 +24,26 @@ _WARN_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="so
 _WARN_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="92400E")
 _EDITED_FILL = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
 _EDITED_FONT = Font(name="Malgun Gothic", size=10, bold=False, color="1E40AF")
+_SUMMARY_AVG_FILL = PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid")
+_SUMMARY_STD_FILL = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+_SUMMARY_LABEL_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="0F172A")
+_SUMMARY_AVG_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="065F46")
+_SUMMARY_STD_FONT = Font(name="Malgun Gothic", size=10, bold=True, color="1E40AF")
 _DEFAULT_FONT = Font(name="Malgun Gothic", size=10, color="0F172A")
 
 _THIN_SIDE = Side(style="thin", color="CBD5E1")
 _DARK_SIDE = Side(style="thin", color="94A3B8")
+_SUMMARY_TOP_SIDE = Side(style="medium", color="475569")
 _WARN_SIDE = Side(style="medium", color="D97706")
 _CELL_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
 _HEADER_BORDER = Border(left=_DARK_SIDE, right=_DARK_SIDE, top=_DARK_SIDE, bottom=_DARK_SIDE)
+_SUMMARY_TOP_BORDER = Border(left=_DARK_SIDE, right=_DARK_SIDE, top=_SUMMARY_TOP_SIDE, bottom=_DARK_SIDE)
 _WARN_BORDER = Border(left=_WARN_SIDE, right=_WARN_SIDE, top=_WARN_SIDE, bottom=_WARN_SIDE)
+
+_INDEX_HEADER_RE = re.compile(
+    r"^(sr\.?|no\.?|#|id|번호|순번|시료(\s*번호)?|구분|항목|샘플)$",
+    re.IGNORECASE,
+)
 
 _FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r")
 
@@ -99,6 +111,7 @@ def _populate_data_sheet(
     metadata_lines: list[str] | None = None,
     detected_date: str | None = None,
     include_axis_headers: bool | None = None,
+    include_summary_rows: bool = False,
 ) -> list[tuple[str, int, int, str, str, float, str, str]]:
     """Fill a worksheet preserving merged cells, Korean headers, dates, numbers, and review highlights."""
     meta = [m.strip() for m in (metadata_lines or []) if m and m.strip()]
@@ -172,6 +185,9 @@ def _populate_data_sheet(
 
     occupied: set[tuple[int, int]] = set()
     sorted_cells = sorted(cells, key=lambda c: (c.row, c.col))
+    numeric_rows_by_col: dict[int, list[int]] = {}
+    header_texts_by_col: dict[int, list[str]] = {}
+    non_numeric_data_cols: set[int] = set()
 
     for cell_data in sorted_cells:
         r1 = cell_data.row + row_offset
@@ -204,6 +220,9 @@ def _populate_data_sheet(
         clean_text = cell_data.text.strip()
         is_header_like = cell_data.cell_type in ("header", "metadata")
 
+        if (is_header_like or cell_data.row == 0) and clean_text and c1 == c2:
+            header_texts_by_col.setdefault(c1, []).append(clean_text)
+
         numeric_val = (
             parse_numeric_value(clean_text)
             if (clean_text and cell_data.cell_type not in ("date", "metadata"))
@@ -215,10 +234,14 @@ def _populate_data_sheet(
             xl_cell.number_format = "#,##0.####" if isinstance(numeric_val, float) else "#,##0"
             horiz = "center" if is_header_like else "right"
             xl_cell.alignment = Alignment(horizontal=horiz, vertical="center")
+            if not is_header_like and r1 == r2 and c1 == c2:
+                numeric_rows_by_col.setdefault(c1, []).append(r1)
         else:
             xl_cell.value = _safe_excel_text(cell_data.text) if clean_text else None
             horiz = "left" if (cell_data.cell_type == "metadata" or c_span >= 4) else "center"
             xl_cell.alignment = Alignment(horizontal=horiz, vertical="center", wrap_text=True)
+            if not is_header_like and clean_text and c1 == c2:
+                non_numeric_data_cols.add(c1)
 
         is_blank = clean_text == "" or cell_data.cell_type == "empty"
         is_low_conf = (not is_blank) and (
@@ -306,7 +329,68 @@ def _populate_data_sheet(
             if (r, c) not in occupied:
                 ws.cell(row=r, column=c).border = _CELL_BORDER
 
-    for col_idx in range(1, col_offset + max_col):
+    # Optional Excel formula summary rows: AVERAGE & STDEV per numeric column
+    extra_label_col: int | None = None
+    if include_summary_rows and max_row > 0 and max_col > 0 and numeric_rows_by_col:
+        first_col_xl = col_offset
+        first_col_headers = [h.strip() for h in header_texts_by_col.get(first_col_xl, [])]
+        first_col_is_index = (not use_axis) and (
+            any(_INDEX_HEADER_RE.match(h) for h in first_col_headers)
+            or (first_col_xl in non_numeric_data_cols and first_col_xl not in numeric_rows_by_col)
+            or (first_col_xl not in numeric_rows_by_col)
+        )
+
+        # Exclude index column (e.g., Sr. / 번호) from summary formulas when it hosts the row labels
+        stat_cols = {
+            col_xl: r_list
+            for col_xl, r_list in numeric_rows_by_col.items()
+            if not (first_col_is_index and col_xl == first_col_xl)
+        }
+        if not stat_cols:
+            # Fallback: if only col 0 had numbers, treat it as a real measurement column
+            first_col_is_index = False
+            stat_cols = dict(numeric_rows_by_col)
+
+        all_data_rows = [r for r_list in stat_cols.values() for r in r_list]
+        if all_data_rows:
+            data_start_xl = min(all_data_rows)
+            data_end_xl = max(all_data_rows)
+            avg_row = row_offset + max_row
+            std_row = avg_row + 1
+
+            if use_axis:
+                label_col = 1
+            elif first_col_is_index:
+                label_col = first_col_xl
+            else:
+                label_col = col_offset + max_col
+                extra_label_col = label_col
+
+            summary_specs = [
+                (avg_row, "평균 (AVG)", "AVERAGE", _SUMMARY_AVG_FILL, _SUMMARY_AVG_FONT, _SUMMARY_TOP_BORDER, 1),
+                (std_row, "표준편차 (STDEV)", "STDEV", _SUMMARY_STD_FILL, _SUMMARY_STD_FONT, _HEADER_BORDER, 2),
+            ]
+            span_end_col = max(col_offset + max_col - 1, label_col)
+            for s_row, label_text, fn_name, s_fill, s_font, s_border, min_count in summary_specs:
+                for cc in range(1 if use_axis else col_offset, span_end_col + 1):
+                    sc = ws.cell(row=s_row, column=cc)
+                    sc.fill = s_fill
+                    sc.border = s_border
+                    if cc == label_col:
+                        sc.value = label_text
+                        sc.font = _SUMMARY_LABEL_FONT
+                        sc.alignment = Alignment(horizontal="center", vertical="center")
+                        col_widths[cc] = max(col_widths.get(cc, 10), _display_width(label_text) + 3)
+                    elif cc in stat_cols and len(stat_cols[cc]) >= min_count:
+                        col_ltr = get_column_letter(cc)
+                        sc.value = f"={fn_name}({col_ltr}{data_start_xl}:{col_ltr}{data_end_xl})"
+                        sc.font = s_font
+                        sc.number_format = "#,##0.00"
+                        sc.alignment = Alignment(horizontal="right", vertical="center")
+                ws.row_dimensions[s_row].height = 20
+
+    total_cols_to_size = max(col_offset + max_col, (extra_label_col + 1) if extra_label_col else 0)
+    for col_idx in range(1, total_cols_to_size):
         width = col_widths.get(col_idx, 10)
         ws.column_dimensions[get_column_letter(col_idx)].width = min(28, max(8, width))
 
@@ -381,6 +465,7 @@ def build_excel_bytes(payload: ExcelExportRequest) -> bytes:
         metadata_lines=payload.metadata_lines,
         detected_date=payload.detected_date,
         include_axis_headers=payload.include_axis_headers,
+        include_summary_rows=payload.include_summary_rows,
     )
     _append_review_sheet(
         wb=wb,
@@ -418,6 +503,7 @@ def build_batch_excel_bytes(payload: ExcelBatchExportRequest) -> bytes:
             metadata_lines=sheet.metadata_lines,
             detected_date=sheet.detected_date,
             include_axis_headers=sheet.include_axis_headers,
+            include_summary_rows=sheet.include_summary_rows,
         )
         all_review_rows.extend(review_rows)
 

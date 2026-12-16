@@ -90,6 +90,7 @@ class ExcelExportRequest(BaseModel):
     metadata_lines: list[str] = Field(default_factory=list)
     detected_date: str | None = None
     include_axis_headers: bool | None = None
+    include_summary_rows: bool = False
     cells: list[ExcelCellInput]
 
 
@@ -102,6 +103,7 @@ class ExcelSheetInput(BaseModel):
     metadata_lines: list[str] = Field(default_factory=list)
     detected_date: str | None = None
     include_axis_headers: bool | None = None
+    include_summary_rows: bool = False
     cells: list[ExcelCellInput]
 
 

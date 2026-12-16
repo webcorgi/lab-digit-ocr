@@ -248,6 +248,7 @@ export async function downloadExcel(
     metadataLines?: string[];
     detectedDate?: string | null;
     includeAxisHeaders?: boolean;
+    includeSummaryRows?: boolean;
     cells: CellResult[];
   }
 ): Promise<void> {
@@ -263,6 +264,7 @@ export async function downloadExcel(
       metadata_lines: params.metadataLines ?? [],
       detected_date: params.detectedDate ?? null,
       include_axis_headers: params.includeAxisHeaders ?? null,
+      include_summary_rows: Boolean(params.includeSummaryRows),
       cells: serializeCells(params.cells),
     }),
   });
@@ -284,6 +286,7 @@ export async function downloadBatchExcel(
       metadataLines?: string[];
       detectedDate?: string | null;
       includeAxisHeaders?: boolean;
+      includeSummaryRows?: boolean;
       cells: CellResult[];
     }>;
   }
@@ -302,6 +305,7 @@ export async function downloadBatchExcel(
         metadata_lines: s.metadataLines ?? [],
         detected_date: s.detectedDate ?? null,
         include_axis_headers: s.includeAxisHeaders ?? null,
+        include_summary_rows: Boolean(s.includeSummaryRows),
         cells: serializeCells(s.cells),
       })),
     }),

@@ -289,4 +289,80 @@ def test_auth_gate_and_production_hardening(temp_onnx_models_dir: Path, tmp_path
     assert rec.status_code == 200
 
 
+def test_excel_export_summary_rows_average_and_stdev(temp_onnx_models_dir: Path, tmp_path: Path):
+    client = _make_test_client(temp_onnx_models_dir, tmp_path / "al")
+    res = client.post(
+        "/api/v1/export-xlsx",
+        json={
+            "filename": "summary_lab.xlsx",
+            "sheet_title": "골든볼",
+            "confidence_threshold": 0.95,
+            "rows": 4,
+            "cols": 3,
+            "metadata_lines": ["품종: 골든볼"],
+            "include_axis_headers": False,
+            "include_summary_rows": True,
+            "cells": [
+                {"row": 0, "col": 0, "cell_type": "header", "text": "번호"},
+                {"row": 0, "col": 1, "cell_type": "header", "text": "과중(g)"},
+                {"row": 0, "col": 2, "cell_type": "header", "text": "당도(Brix)"},
+                {"row": 1, "col": 0, "cell_type": "number", "text": "1"},
+                {"row": 1, "col": 1, "cell_type": "number", "text": "325.9"},
+                {"row": 1, "col": 2, "cell_type": "number", "text": "12.5"},
+                {"row": 2, "col": 0, "cell_type": "number", "text": "2"},
+                {"row": 2, "col": 1, "cell_type": "number", "text": "291.0"},
+                {"row": 2, "col": 2, "cell_type": "number", "text": "13.3"},
+                {"row": 3, "col": 0, "cell_type": "number", "text": "3"},
+                {"row": 3, "col": 1, "cell_type": "number", "text": "289.1"},
+                {"row": 3, "col": 2, "cell_type": "empty", "text": ""},
+            ],
+        },
+    )
+    assert res.status_code == 200
+    wb = load_workbook(io.BytesIO(res.content))
+    ws = wb["골든볼"]
+    # Row 1: metadata banner, Row 2: header, Rows 3..5: data, Row 6: AVERAGE, Row 7: STDEV
+    assert ws["A6"].value == "평균 (AVG)"
+    assert ws["B6"].value == "=AVERAGE(B3:B5)"
+    assert ws["C6"].value == "=AVERAGE(C3:C5)"
+    assert ws["A7"].value == "표준편차 (STDEV)"
+    assert ws["B7"].value == "=STDEV(B3:B5)"
+    assert ws["C7"].value == "=STDEV(C3:C5)"
+
+    # Batch export also respects include_summary_rows on axis-header numeric sheets
+    batch = client.post(
+        "/api/v1/export-xlsx-batch",
+        json={
+            "filename": "batch_summary.xlsx",
+            "sheets": [
+                {
+                    "sheet_title": "Matrix",
+                    "source_filename": "m.png",
+                    "rows": 2,
+                    "cols": 2,
+                    "include_axis_headers": True,
+                    "include_summary_rows": True,
+                    "cells": [
+                        {"row": 0, "col": 0, "cell_type": "number", "text": "10"},
+                        {"row": 0, "col": 1, "cell_type": "number", "text": "20"},
+                        {"row": 1, "col": 0, "cell_type": "number", "text": "30"},
+                        {"row": 1, "col": 1, "cell_type": "text", "text": "memo"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert batch.status_code == 200
+    bwb = load_workbook(io.BytesIO(batch.content))
+    bws = bwb["Matrix"]
+    # Row 1: Col headers, Rows 2..3: data, Row 4: AVERAGE, Row 5: STDEV
+    assert bws["A4"].value == "평균 (AVG)"
+    assert bws["B4"].value == "=AVERAGE(B2:B3)"
+    assert bws["C4"].value == "=AVERAGE(C2:C3)"
+    assert bws["A5"].value == "표준편차 (STDEV)"
+    assert bws["B5"].value == "=STDEV(B2:B3)"
+    assert bws["C5"].value is None  # Only 1 numeric value in col C -> no STDEV formula (#DIV/0! avoided)
+
+
+
 
