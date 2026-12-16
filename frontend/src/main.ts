@@ -2176,11 +2176,19 @@ function pasteGridAtSelection(rawText: string): boolean {
 function detectHeaderRowCount(active: BatchItem): number {
   if (!active.result || active.result.rows === 0) return 0;
   let count = 0;
-  const limit = Math.min(5, active.result.rows);
+  const limit = Math.min(4, active.result.rows);
   for (let r = 0; r < limit; r++) {
     const rowCells = active.cells.filter((c) => c.row <= r && c.row + Math.max(1, c.row_span ?? 1) > r);
-    const hasHeader = rowCells.some((c) => c.cell_type === "header");
-    if (hasHeader) {
+    const nonEmpty = rowCells.filter((c) => c.text.trim() !== "");
+    if (nonEmpty.length === 0) break;
+    const headerTyped = nonEmpty.filter((c) => c.cell_type === "header" || c.cell_type === "metadata").length;
+    const hasDecimalMeasurement = nonEmpty.some((c) => /^-?\d+\.\d*$/.test(c.text.trim()));
+    const numericLike = nonEmpty.filter((c) => /^-?\d+(?:\.\d*)?$/.test(c.text.trim())).length;
+    const isHdrRow =
+      r === 0
+        ? headerTyped > 0 || numericLike < nonEmpty.length / 2
+        : !hasDecimalMeasurement && headerTyped >= Math.ceil(nonEmpty.length / 2) && numericLike < nonEmpty.length;
+    if (isHdrRow) {
       count = r + 1;
     } else {
       break;
