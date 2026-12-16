@@ -77,6 +77,13 @@ interface SavedCorrection {
   crop_base64: string;
 }
 
+interface GridRect {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
+}
+
 interface BatchItem {
   id: string;
   file: File;
@@ -89,6 +96,8 @@ interface BatchItem {
   result: RecognitionResponse | null;
   cells: CellResult[];
   selectedCellId: string | null;
+  selectedRange: GridRect | null;
+  mergePickMode: boolean;
 }
 
 interface LayoutPrefs {
@@ -127,6 +136,9 @@ interface AppState {
 let itemSeq = 1;
 let manualCellSeq = 1;
 let tutorialAutoShownThisSession = false;
+let cellDragState: { origin: GridRect; activated: boolean } | null = null;
+let mergeHoverRect: GridRect | null = null;
+let suppressCellClickUntil = 0;
 
 function isTrustedRemoteApiUrl(url: string): boolean {
   try {
@@ -673,6 +685,8 @@ async function enqueueFiles(fileList: File[] | FileList): Promise<void> {
     result: null,
     cells: [],
     selectedCellId: null,
+    selectedRange: null,
+    mergePickMode: false,
   }));
 
   const wasEmpty = state.items.length === 0;
@@ -736,6 +750,8 @@ async function processQueue(): Promise<void> {
         const firstWarn = next.cells.find((c) => isCellPendingReview(c));
         const firstNonEmpty = next.cells.find((c) => c.cell_type !== "empty");
         next.selectedCellId = firstWarn?.cell_id ?? firstNonEmpty?.cell_id ?? next.cells[0]?.cell_id ?? null;
+        next.selectedRange = null;
+        next.mergePickMode = false;
         next.status = "done";
         trackEvent("ocr_complete", {
           mode: res.mode_used,
@@ -789,6 +805,8 @@ async function rerunAllItems(): Promise<void> {
     item.result = null;
     item.cells = [];
     item.selectedCellId = null;
+    item.selectedRange = null;
+    item.mergePickMode = false;
   }
   render();
   await processQueue();
@@ -834,16 +852,22 @@ function scrollSelectedBboxIntoView(cellId: string): void {
   }
 }
 
-function selectCell(cellId: string, focusInput = false, scrollImage = true): void {
+function selectCell(cellId: string, focusInput = false, scrollImage = true, preserveRange = false): void {
   const active = getActiveItem();
   if (!active) return;
   active.selectedCellId = cellId;
+  if (!preserveRange) {
+    active.selectedRange = null;
+    active.mergePickMode = false;
+    mergeHoverRect = null;
+  }
   document.querySelectorAll<HTMLElement>("[data-bbox-id]").forEach((el) => {
     el.classList.toggle("box-selected", el.dataset.bboxId === cellId);
   });
   document.querySelectorAll<HTMLElement>("[data-cell-td]").forEach((td) => {
     td.classList.toggle("is-selected", td.dataset.cellTd === cellId);
   });
+  updateRangeSelectionVisual();
   updateFocusStrip();
   const confirmSelBtn = document.getElementById("btn-confirm-active-cell") as HTMLButtonElement | null;
   const sel = active.cells.find((c) => c.cell_id === cellId);
@@ -1034,6 +1058,9 @@ function createManualCellAt(r: number, c: number, focusInput = true): CellResult
   active.cells.push(created);
   sortActiveCells(active);
   active.selectedCellId = created.cell_id;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   renderPreservingScroll(focusInput ? created.cell_id : undefined);
   return created;
 }
@@ -1057,11 +1084,307 @@ function fillAllMissingSlots(): void {
   if (added === 0) return;
   sortActiveCells(active);
   if (firstCreatedId) active.selectedCellId = firstCreatedId;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   state.toast = {
     type: "ok",
     text: `인식 누락 빈 칸 ${added}개를 입력 가능한 칸으로 생성했습니다. (엑셀 반영 · AI 학습 제외)`,
   };
   renderPreservingScroll(firstCreatedId ?? undefined);
+}
+
+function getCellRect(cell: CellResult): GridRect {
+  const rSpan = Math.max(1, cell.row_span ?? 1);
+  const cSpan = Math.max(1, cell.col_span ?? 1);
+  return {
+    r1: cell.row,
+    c1: cell.col,
+    r2: cell.row + rSpan - 1,
+    c2: cell.col + cSpan - 1,
+  };
+}
+
+function getTdRect(td: HTMLElement | null): GridRect | null {
+  if (!td) return null;
+  const r1 = Number(td.dataset.r1);
+  const c1 = Number(td.dataset.c1);
+  const r2 = Number(td.dataset.r2);
+  const c2 = Number(td.dataset.c2);
+  if (!Number.isFinite(r1) || !Number.isFinite(c1) || !Number.isFinite(r2) || !Number.isFinite(c2)) {
+    return null;
+  }
+  return { r1, c1, r2, c2 };
+}
+
+function unionRects(a: GridRect, b: GridRect): GridRect {
+  return {
+    r1: Math.min(a.r1, b.r1),
+    c1: Math.min(a.c1, b.c1),
+    r2: Math.max(a.r2, b.r2),
+    c2: Math.max(a.c2, b.c2),
+  };
+}
+
+function expandRectToFullCells(
+  cells: CellResult[],
+  raw: GridRect,
+  maxRows: number,
+  maxCols: number
+): GridRect {
+  let r1 = Math.max(0, Math.min(raw.r1, raw.r2));
+  let r2 = Math.min(maxRows - 1, Math.max(raw.r1, raw.r2));
+  let c1 = Math.max(0, Math.min(raw.c1, raw.c2));
+  let c2 = Math.min(maxCols - 1, Math.max(raw.c1, raw.c2));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const cell of cells) {
+      const cr = getCellRect(cell);
+      const overlaps = !(cr.r2 < r1 || cr.r1 > r2 || cr.c2 < c1 || cr.c1 > c2);
+      if (overlaps) {
+        if (cr.r1 < r1) {
+          r1 = cr.r1;
+          changed = true;
+        }
+        if (cr.r2 > r2) {
+          r2 = cr.r2;
+          changed = true;
+        }
+        if (cr.c1 < c1) {
+          c1 = cr.c1;
+          changed = true;
+        }
+        if (cr.c2 > c2) {
+          c2 = cr.c2;
+          changed = true;
+        }
+      }
+    }
+  }
+  return { r1, c1, r2, c2 };
+}
+
+function isMergeableRect(active: BatchItem, rect: GridRect | null): boolean {
+  if (!active.result || !rect) return false;
+  const exp = expandRectToFullCells(active.cells, rect, active.result.rows, active.result.cols);
+  const rSpan = exp.r2 - exp.r1 + 1;
+  const cSpan = exp.c2 - exp.c1 + 1;
+  if (rSpan * cSpan < 2) return false;
+  const exactSingle = active.cells.find(
+    (c) =>
+      c.row === exp.r1 &&
+      c.col === exp.c1 &&
+      Math.max(1, c.row_span ?? 1) === rSpan &&
+      Math.max(1, c.col_span ?? 1) === cSpan
+  );
+  return !exactSingle;
+}
+
+function getActiveAnchorRect(active: BatchItem): GridRect | null {
+  const sel = active.cells.find((c) => c.cell_id === active.selectedCellId);
+  if (sel) return getCellRect(sel);
+  if (active.selectedRange) return active.selectedRange;
+  return null;
+}
+
+function updateRangeSelectionVisual(): void {
+  const active = getActiveItem();
+  const range = active?.selectedRange ?? null;
+  const preview = active?.mergePickMode ? mergeHoverRect : null;
+
+  document.querySelectorAll<HTMLElement>(".sheet-table td[data-r1]").forEach((td) => {
+    const tr = getTdRect(td);
+    const inRange = Boolean(
+      tr && range && tr.r1 >= range.r1 && tr.r2 <= range.r2 && tr.c1 >= range.c1 && tr.c2 <= range.c2
+    );
+    const inPreview = Boolean(
+      tr && preview && tr.r1 >= preview.r1 && tr.r2 <= preview.r2 && tr.c1 >= preview.c1 && tr.c2 <= preview.c2
+    );
+    td.classList.toggle("is-in-range", inRange);
+    td.classList.toggle("is-merge-preview", inPreview);
+  });
+
+  const tableEl = document.querySelector<HTMLElement>(".sheet-table");
+  if (tableEl) {
+    tableEl.classList.toggle("is-merge-picking", Boolean(active?.mergePickMode));
+  }
+
+  const editBar = document.getElementById("table-edit-bar");
+  if (editBar) {
+    editBar.classList.toggle("is-merge-picking", Boolean(active?.mergePickMode));
+  }
+
+  const mergeBtn = document.getElementById("btn-merge-cell") as HTMLButtonElement | null;
+  const tipEl = document.getElementById("table-edit-tip");
+  if (!active || !active.result) return;
+
+  const mergeable = isMergeableRect(active, range);
+  const canPick = Boolean(getActiveAnchorRect(active));
+  if (mergeBtn) {
+    if (active.mergePickMode) {
+      mergeBtn.disabled = false;
+      mergeBtn.textContent = "✕ 합치기 취소";
+      mergeBtn.classList.remove("is-accent");
+      mergeBtn.classList.add("is-merge-active");
+    } else if (mergeable && range) {
+      const rSpan = range.r2 - range.r1 + 1;
+      const cSpan = range.c2 - range.c1 + 1;
+      mergeBtn.disabled = false;
+      mergeBtn.textContent = `⊟ 칸 합치기 (${rSpan}×${cSpan})`;
+      mergeBtn.classList.add("is-accent");
+      mergeBtn.classList.remove("is-merge-active");
+    } else {
+      mergeBtn.disabled = !canPick;
+      mergeBtn.textContent = "⊟ 칸 합치기";
+      mergeBtn.classList.remove("is-accent", "is-merge-active");
+    }
+  }
+
+  if (tipEl) {
+    if (active.mergePickMode) {
+      if (preview && isMergeableRect(active, preview)) {
+        const pr = preview.r2 - preview.r1 + 1;
+        const pc = preview.c2 - preview.c1 + 1;
+        tipEl.textContent = `클릭 시 ${pr}×${pc} (${pr * pc}칸)을 하나로 합칩니다 · 취소(Esc)`;
+      } else {
+        tipEl.textContent = "합칠 마지막 칸을 클릭하세요 · 드래그·Shift+클릭도 가능 (Esc 취소)";
+      }
+      tipEl.classList.add("is-highlight");
+    } else if (mergeable && range) {
+      const rSpan = range.r2 - range.r1 + 1;
+      const cSpan = range.c2 - range.c1 + 1;
+      tipEl.textContent = `${rSpan}×${cSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`;
+      tipEl.classList.add("is-highlight");
+    } else {
+      tipEl.textContent = "드래그·Shift+클릭 후 칸 합치기 · 빈 칸(+) 클릭 시 칸 생성 (AI 학습 제외)";
+      tipEl.classList.remove("is-highlight");
+    }
+  }
+}
+
+function mergeCellRange(rawRect: GridRect): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const rect = expandRectToFullCells(active.cells, rawRect, active.result.rows, active.result.cols);
+  if (!isMergeableRect(active, rect)) {
+    active.mergePickMode = false;
+    active.selectedRange = null;
+    mergeHoverRect = null;
+    updateRangeSelectionVisual();
+    return;
+  }
+
+  const rSpan = rect.r2 - rect.r1 + 1;
+  const cSpan = rect.c2 - rect.c1 + 1;
+  const inside: CellResult[] = [];
+  const outside: CellResult[] = [];
+  for (const cell of active.cells) {
+    const cr = getCellRect(cell);
+    const isInside = cr.r1 >= rect.r1 && cr.r2 <= rect.r2 && cr.c1 >= rect.c1 && cr.c2 <= rect.c2;
+    if (isInside) inside.push(cell);
+    else outside.push(cell);
+  }
+  inside.sort((a, b) => (a.row !== b.row ? a.row - b.row : a.col - b.col));
+
+  const rowTexts = new Map<number, string[]>();
+  for (const c of inside) {
+    const t = c.text.trim();
+    if (!t) continue;
+    const arr = rowTexts.get(c.row) ?? [];
+    arr.push(t);
+    rowTexts.set(c.row, arr);
+  }
+  const mergedText = Array.from(rowTexts.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, parts]) => parts.join(" "))
+    .join("\n");
+
+  let mergedType: CellType = "number";
+  if (inside.some((c) => c.cell_type === "header")) mergedType = "header";
+  else if (inside.some((c) => c.cell_type === "metadata")) mergedType = "metadata";
+  else if (inside.some((c) => c.cell_type === "date")) mergedType = "date";
+  else if (inside.some((c) => c.cell_type === "text")) mergedType = "text";
+  else if (inside.length === 0) {
+    const sameRowHeader = active.cells.some((c) => c.row === rect.r1 && c.cell_type === "header");
+    mergedType = sameRowHeader ? "header" : "number";
+  }
+
+  let bx1 = Infinity;
+  let by1 = Infinity;
+  let bx2 = -Infinity;
+  let by2 = -Infinity;
+  for (const c of inside) {
+    const [x1, y1, x2, y2] = c.bbox;
+    if (x2 > x1 && y2 > y1) {
+      if (x1 < bx1) bx1 = x1;
+      if (y1 < by1) by1 = y1;
+      if (x2 > bx2) bx2 = x2;
+      if (y2 > by2) by2 = y2;
+    }
+  }
+  const mergedBbox: [number, number, number, number] =
+    Number.isFinite(bx1) && bx2 > bx1 && by2 > by1 ? [bx1, by1, bx2, by2] : [0, 0, 0, 0];
+
+  const mergedCell: CellResult = {
+    ...makeManualCell(rect.r1, rect.c1, mergedType),
+    row_span: rSpan,
+    col_span: cSpan,
+    bbox: mergedBbox,
+    text: mergedText,
+    original_text: mergedText,
+    review_reason: "manual_merge",
+  };
+
+  active.cells = [...outside, mergedCell];
+  sortActiveCells(active);
+  active.selectedCellId = mergedCell.cell_id;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
+  state.toast = {
+    type: "ok",
+    text: `${rSpan}×${cSpan} (${rSpan * cSpan}칸)을 하나로 합쳤습니다.`,
+  };
+  renderPreservingScroll(mergedCell.cell_id);
+}
+
+function mergeCellWithNeighbor(cellId: string, dir: "right" | "down"): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const cell = active.cells.find((x) => x.cell_id === cellId);
+  if (!cell) return;
+  const cr = getCellRect(cell);
+  if (dir === "right") {
+    if (cr.c2 + 1 >= active.result.cols) return;
+    mergeCellRange({ r1: cr.r1, c1: cr.c1, r2: cr.r2, c2: cr.c2 + 1 });
+  } else {
+    if (cr.r2 + 1 >= active.result.rows) return;
+    mergeCellRange({ r1: cr.r1, c1: cr.c1, r2: cr.r2 + 1, c2: cr.c2 });
+  }
+}
+
+function handleMergeToolbarClick(): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  if (active.mergePickMode) {
+    active.mergePickMode = false;
+    mergeHoverRect = null;
+    updateRangeSelectionVisual();
+    return;
+  }
+  if (active.selectedRange && isMergeableRect(active, active.selectedRange)) {
+    mergeCellRange(active.selectedRange);
+    return;
+  }
+  const anchor = getActiveAnchorRect(active);
+  if (!anchor) {
+    setToast("err", "먼저 합칠 시작 칸을 클릭해 선택해 주세요.");
+    return;
+  }
+  active.mergePickMode = true;
+  mergeHoverRect = anchor;
+  updateRangeSelectionVisual();
 }
 
 function splitMergedCell(cellId: string): void {
@@ -1094,6 +1417,9 @@ function splitMergedCell(cellId: string): void {
   }
   sortActiveCells(active);
   active.selectedCellId = cell.cell_id;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   state.toast = {
     type: "ok",
     text: `병합된 ${rSpan}×${cSpan} 칸을 ${rSpan * cSpan}개 개별 칸으로 나누었습니다.`,
@@ -1121,6 +1447,9 @@ function addTableRow(): void {
   }
   sortActiveCells(active);
   if (focusId) active.selectedCellId = focusId;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   state.toast = { type: "ok", text: `${newRow + 1}행을 추가했습니다.` };
   renderPreservingScroll(focusId ?? undefined, "bottom");
 }
@@ -1146,6 +1475,9 @@ function addTableColumn(): void {
   }
   sortActiveCells(active);
   if (focusId) active.selectedCellId = focusId;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   state.toast = { type: "ok", text: `${newCol + 1}열을 추가했습니다.` };
   renderPreservingScroll(focusId ?? undefined, "right");
 }
@@ -1158,6 +1490,9 @@ function deleteManualCell(cellId: string): void {
   active.cells.splice(idx, 1);
   sortActiveCells(active);
   active.selectedCellId = active.cells[Math.max(0, idx - 1)]?.cell_id ?? null;
+  active.selectedRange = null;
+  active.mergePickMode = false;
+  mergeHoverRect = null;
   renderPreservingScroll();
 }
 
@@ -1224,6 +1559,27 @@ function updateFocusStrip(): void {
           : "";
   const spanLabel = isMerged ? ` (${rSpan}×${cSpan})` : "";
 
+  const res = active.result;
+  const selRange = active.selectedRange;
+  const canMergeSelectedRange = Boolean(selRange && isMergeableRect(active, selRange));
+  const canMergeRight = Boolean(res && sel.col + cSpan < res.cols);
+  const canMergeDown = Boolean(res && sel.row + rSpan < res.rows);
+
+  const rangeMergeHtml =
+    canMergeSelectedRange && selRange
+      ? `<div class="focus-actions">
+           <button type="button" class="btn btn-primary btn-xs w-full" id="btn-focus-merge-range" title="선택한 영역을 하나의 칸으로 합치기">⊟ 선택 영역 합치기 (${selRange.r2 - selRange.r1 + 1}×${selRange.c2 - selRange.c1 + 1})</button>
+         </div>`
+      : "";
+
+  const quickMergeHtml =
+    !canMergeSelectedRange && (canMergeRight || canMergeDown)
+      ? `<div class="focus-actions">
+           ${canMergeRight ? `<button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-focus-merge-right" title="오른쪽 인접 칸과 하나로 합치기">⊟ 오른쪽 합치기</button>` : ""}
+           ${canMergeDown ? `<button type="button" class="btn btn-ghost btn-xs flex-1" id="btn-focus-merge-down" title="아래쪽 인접 칸과 하나로 합치기">⊟ 아래 합치기</button>` : ""}
+         </div>`
+      : "";
+
   const splitActionHtml = isMerged
     ? `<div class="focus-actions">
          <button type="button" class="btn btn-primary btn-xs w-full" id="btn-focus-split-cell" title="병합된 셀을 개별 칸으로 분리해 각각 입력">⊞ 병합 칸 나누기 (${rSpan}×${cSpan} → ${rSpan * cSpan}칸)</button>
@@ -1284,6 +1640,8 @@ function updateFocusStrip(): void {
       ${sel.edited && sel.original_text ? `<span class="focus-orig mono">원본 ${esc(sel.original_text)}</span>` : ""}
     </div>
     ${trainGuardHtml}
+    ${rangeMergeHtml}
+    ${quickMergeHtml}
     ${splitActionHtml}
     ${actionsHtml}
   `;
@@ -1291,6 +1649,11 @@ function updateFocusStrip(): void {
   document.getElementById("btn-confirm-cell")?.addEventListener("click", () => confirmCell(sel.cell_id, true));
   document.getElementById("btn-unconfirm-cell")?.addEventListener("click", () => unconfirmCell(sel.cell_id));
   document.getElementById("btn-clear-cell")?.addEventListener("click", () => clearCellValue(sel.cell_id));
+  document.getElementById("btn-focus-merge-range")?.addEventListener("click", () => {
+    if (active.selectedRange) mergeCellRange(active.selectedRange);
+  });
+  document.getElementById("btn-focus-merge-right")?.addEventListener("click", () => mergeCellWithNeighbor(sel.cell_id, "right"));
+  document.getElementById("btn-focus-merge-down")?.addEventListener("click", () => mergeCellWithNeighbor(sel.cell_id, "down"));
   document.getElementById("btn-focus-split-cell")?.addEventListener("click", () => splitMergedCell(sel.cell_id));
   document.getElementById("btn-delete-manual-cell")?.addEventListener("click", () => deleteManualCell(sel.cell_id));
   document.getElementById("chk-exclude-training")?.addEventListener("change", (ev) => {
@@ -1977,8 +2340,15 @@ function renderCenterStage(active: BatchItem | null): string {
       if (covered.has(`${r}:${c}`)) continue;
       const cell = map.get(`${r}:${c}`);
       if (!cell) {
+        const inRange = Boolean(
+          active.selectedRange &&
+            r >= active.selectedRange.r1 &&
+            r <= active.selectedRange.r2 &&
+            c >= active.selectedRange.c1 &&
+            c <= active.selectedRange.c2
+        );
         tds.push(
-          `<td class="cell-empty cell-slot-addable" data-create-slot="${r}:${c}" title="${r + 1}행 ${c + 1}열 · 인식 안 된 빈 칸 (클릭해 새 칸 만들기)">` +
+          `<td class="cell-empty cell-slot-addable ${inRange ? "is-in-range" : ""}" data-create-slot="${r}:${c}" data-r1="${r}" data-c1="${c}" data-r2="${r}" data-c2="${c}" title="${r + 1}행 ${c + 1}열 · 인식 안 된 빈 칸 (클릭해 새 칸 만들기 · Shift+클릭/드래그로 합치기 선택)">` +
             `<button type="button" class="slot-add-btn" data-create-slot="${r}:${c}" aria-label="${r + 1}행 ${c + 1}열 새 칸 만들기">+</button>` +
           `</td>`
         );
@@ -2001,6 +2371,14 @@ function renderCenterStage(active: BatchItem | null): string {
       const isEmpty = cell.cell_type === "empty";
       const isNum = cell.cell_type === "number";
 
+      const inRange = Boolean(
+        active.selectedRange &&
+          r >= active.selectedRange.r1 &&
+          r + rSpan - 1 <= active.selectedRange.r2 &&
+          c >= active.selectedRange.c1 &&
+          c + cSpan - 1 <= active.selectedRange.c2
+      );
+
       const cls = [
         "cell-td",
         isHeader ? "is-header" : "",
@@ -2013,6 +2391,7 @@ function renderCenterStage(active: BatchItem | null): string {
         cell.edited ? "is-edited" : "",
         inv ? "is-invalid" : "",
         active.selectedCellId === cell.cell_id ? "is-selected" : "",
+        inRange ? "is-in-range" : "",
         dim ? "is-dimmed" : "",
       ]
         .filter(Boolean)
@@ -2056,7 +2435,7 @@ function renderCenterStage(active: BatchItem | null): string {
               ? " (맞음 확인)"
               : ""
       }`;
-      tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
+      tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" data-r1="${r}" data-c1="${c}" data-r2="${r + rSpan - 1}" data-c2="${c + cSpan - 1}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
     }
     return `<tr><th class="row-hdr">${r + 1}</th>${tds.join("")}</tr>`;
   }).join("");
@@ -2068,6 +2447,25 @@ function renderCenterStage(active: BatchItem | null): string {
   const selRSpan = Math.max(1, selCell?.row_span ?? 1);
   const selCSpan = Math.max(1, selCell?.col_span ?? 1);
   const canSplitSelected = Boolean(selCell && (selRSpan > 1 || selCSpan > 1));
+  const mergeableRange = isMergeableRect(active, active.selectedRange) ? active.selectedRange : null;
+  const mergeRangeRSpan = mergeableRange ? mergeableRange.r2 - mergeableRange.r1 + 1 : 0;
+  const mergeRangeCSpan = mergeableRange ? mergeableRange.c2 - mergeableRange.c1 + 1 : 0;
+  const canStartMerge = Boolean(selCell || active.selectedRange);
+  const mergeBtnCls = active.mergePickMode
+    ? "is-merge-active"
+    : mergeableRange
+      ? "is-accent"
+      : "";
+  const mergeBtnLabel = active.mergePickMode
+    ? "✕ 합치기 취소"
+    : mergeableRange
+      ? `⊟ 칸 합치기 (${mergeRangeRSpan}×${mergeRangeCSpan})`
+      : "⊟ 칸 합치기";
+  const editTipText = active.mergePickMode
+    ? "합칠 마지막 칸을 클릭하세요 · 드래그·Shift+클릭도 가능 (Esc 취소)"
+    : mergeableRange
+      ? `${mergeRangeRSpan}×${mergeRangeCSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`
+      : "드래그·Shift+클릭 후 칸 합치기 · 빈 칸(+) 클릭 시 칸 생성 (AI 학습 제외)";
 
   return `
     <div class="split-workspace" id="split-workspace">
@@ -2098,21 +2496,22 @@ function renderCenterStage(active: BatchItem | null): string {
       </div>
 
       <section class="bottom-table-pane" id="bottom-table-pane">
-        <div class="table-edit-bar" id="table-edit-bar">
+        <div class="table-edit-bar ${active.mergePickMode ? "is-merge-picking" : ""}" id="table-edit-bar">
           <div class="table-edit-tools">
             ${
               missingSlotCount > 0
                 ? `<button type="button" class="tbl-tool-btn is-accent" id="btn-fill-missing-slots" title="인식이 누락된 빈 칸들을 한 번에 모두 입력 가능하게 생성">+ 누락 칸 모두 생성 (${missingSlotCount})</button>`
                 : ""
             }
+            <button type="button" class="tbl-tool-btn ${mergeBtnCls}" id="btn-merge-cell" ${active.mergePickMode || mergeableRange || canStartMerge ? "" : "disabled"} title="여러 칸을 드래그하거나 Shift+클릭해 합치기 (1칸 선택 후 누르면 합칠 끝 칸 선택)">${mergeBtnLabel}</button>
             <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 칸 나누기 (${selRSpan}×${selCSpan})` : "⊞ 칸 나누기"}</button>
             <button type="button" class="tbl-tool-btn" id="btn-add-row" title="표 맨 아래에 새 행 추가">+ 행 추가</button>
             <button type="button" class="tbl-tool-btn" id="btn-add-col" title="표 오른쪽에 새 열 추가">+ 열 추가</button>
           </div>
-          <span class="table-edit-tip">빈 칸(+) 클릭 시 바로 칸 생성 · 직접 추가 칸은 엑셀만 반영 (AI 학습 제외)</span>
+          <span class="table-edit-tip ${active.mergePickMode || mergeableRange ? "is-highlight" : ""}" id="table-edit-tip">${editTipText}</span>
         </div>
         <div class="table-wrap" id="table-wrap">
-          <table class="sheet-table">
+          <table class="sheet-table ${active.mergePickMode ? "is-merge-picking" : ""}">
             <thead><tr><th class="row-hdr">#</th>${hdrs}</tr></thead>
             <tbody>${rowsHtml}</tbody>
           </table>
@@ -2495,6 +2894,9 @@ function bindEvents(): void {
       if ((e.target as HTMLElement).closest("[data-remove-item]")) return;
       const id = el.dataset.selectItem;
       if (id && state.activeItemId !== id) {
+        const prev = getActiveItem();
+        if (prev) prev.mergePickMode = false;
+        mergeHoverRect = null;
         state.activeItemId = id;
         render();
       }
@@ -2555,6 +2957,7 @@ function bindEvents(): void {
   document.getElementById("btn-export-batch")?.addEventListener("click", () => void handleDownloadBatchExcel());
 
   document.getElementById("btn-fill-missing-slots")?.addEventListener("click", fillAllMissingSlots);
+  document.getElementById("btn-merge-cell")?.addEventListener("click", handleMergeToolbarClick);
   document.getElementById("btn-split-cell")?.addEventListener("click", () => {
     const active = getActiveItem();
     if (active?.selectedCellId) splitMergedCell(active.selectedCellId);
@@ -2562,8 +2965,131 @@ function bindEvents(): void {
   document.getElementById("btn-add-row")?.addEventListener("click", addTableRow);
   document.getElementById("btn-add-col")?.addEventListener("click", addTableColumn);
 
+  const sheetTable = document.querySelector<HTMLElement>(".sheet-table");
+  if (sheetTable) {
+    sheetTable.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const td = (e.target as HTMLElement | null)?.closest<HTMLElement>("td[data-r1]");
+      const tr = getTdRect(td ?? null);
+      const active = getActiveItem();
+      if (!td || !tr || !active?.result) return;
+
+      // 1) Merge-pick mode: clicking any target cell/slot immediately merges from anchor -> target
+      if (active.mergePickMode) {
+        e.preventDefault();
+        suppressCellClickUntil = Date.now() + 250;
+        const anchor = getActiveAnchorRect(active);
+        if (!anchor) {
+          active.mergePickMode = false;
+          mergeHoverRect = null;
+          updateRangeSelectionVisual();
+          return;
+        }
+        const combined = expandRectToFullCells(
+          active.cells,
+          unionRects(anchor, tr),
+          active.result.rows,
+          active.result.cols
+        );
+        if (isMergeableRect(active, combined)) {
+          mergeCellRange(combined);
+        } else {
+          active.mergePickMode = false;
+          mergeHoverRect = null;
+          updateRangeSelectionVisual();
+        }
+        return;
+      }
+
+      // 2) Shift + Click: Excel-style rectangular range selection (allow normal Shift+click inside same input)
+      if (e.shiftKey) {
+        const anchor = getActiveAnchorRect(active);
+        const sameSingleCell =
+          anchor &&
+          !active.selectedRange &&
+          anchor.r1 === tr.r1 &&
+          anchor.c1 === tr.c1 &&
+          anchor.r2 === tr.r2 &&
+          anchor.c2 === tr.c2;
+        if (anchor && !sameSingleCell) {
+          e.preventDefault();
+          suppressCellClickUntil = Date.now() + 250;
+          const expanded = expandRectToFullCells(
+            active.cells,
+            unionRects(anchor, tr),
+            active.result.rows,
+            active.result.cols
+          );
+          active.selectedRange = isMergeableRect(active, expanded) ? expanded : null;
+          window.getSelection()?.removeAllRanges();
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          updateRangeSelectionVisual();
+          updateFocusStrip();
+          return;
+        }
+      }
+
+      // 3) Begin potential multi-cell drag (activates only once pointer enters a different td)
+      cellDragState = { origin: tr, activated: false };
+    });
+
+    sheetTable.addEventListener("mouseover", (e) => {
+      const td = (e.target as HTMLElement | null)?.closest<HTMLElement>("td[data-r1]");
+      const tr = getTdRect(td ?? null);
+      const active = getActiveItem();
+      if (!td || !tr || !active?.result) return;
+
+      if (active.mergePickMode) {
+        const anchor = getActiveAnchorRect(active);
+        if (anchor) {
+          mergeHoverRect = expandRectToFullCells(
+            active.cells,
+            unionRects(anchor, tr),
+            active.result.rows,
+            active.result.cols
+          );
+          updateRangeSelectionVisual();
+        }
+        return;
+      }
+
+      if (cellDragState) {
+        const o = cellDragState.origin;
+        const leftOrigin = tr.r1 !== o.r1 || tr.c1 !== o.c1 || tr.r2 !== o.r2 || tr.c2 !== o.c2;
+        if (leftOrigin && !cellDragState.activated) {
+          cellDragState.activated = true;
+          sheetTable.classList.add("is-selecting-cells");
+          window.getSelection()?.removeAllRanges();
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        }
+        if (cellDragState.activated) {
+          const expanded = expandRectToFullCells(
+            active.cells,
+            unionRects(o, tr),
+            active.result.rows,
+            active.result.cols
+          );
+          active.selectedRange = isMergeableRect(active, expanded) ? expanded : null;
+          updateRangeSelectionVisual();
+          updateFocusStrip();
+        }
+      }
+    });
+
+    sheetTable.addEventListener("mouseleave", () => {
+      const active = getActiveItem();
+      if (active?.mergePickMode) {
+        mergeHoverRect = getActiveAnchorRect(active);
+        updateRangeSelectionVisual();
+      }
+    });
+  }
+
   document.querySelectorAll<HTMLElement>("td[data-create-slot]").forEach((td) => {
-    td.addEventListener("click", () => {
+    td.addEventListener("click", (e) => {
+      if (Date.now() < suppressCellClickUntil || e.shiftKey) return;
+      const active = getActiveItem();
+      if (active?.mergePickMode) return;
       const coord = td.dataset.createSlot;
       if (!coord) return;
       const [rStr, cStr] = coord.split(":");
@@ -2586,7 +3112,10 @@ function bindEvents(): void {
     const id = inp.dataset.editCell!;
     const r = Number(inp.dataset.row);
     const c = Number(inp.dataset.col);
-    inp.addEventListener("focus", () => selectCell(id, false, true));
+    inp.addEventListener("focus", () => {
+      if (cellDragState?.activated || Date.now() < suppressCellClickUntil) return;
+      selectCell(id, false, true);
+    });
     inp.addEventListener("keydown", (e) => handleCellKeyNav(e as KeyboardEvent, r, c, id));
     inp.addEventListener("input", () => {
       const active = getActiveItem();
@@ -2690,6 +3219,32 @@ window.addEventListener("paste", (e) => {
   if (files.length) {
     e.preventDefault();
     void enqueueFiles(files);
+  }
+});
+
+window.addEventListener("mouseup", () => {
+  if (!cellDragState) return;
+  const wasActivated = cellDragState.activated;
+  cellDragState = null;
+  document.querySelector(".sheet-table")?.classList.remove("is-selecting-cells");
+  if (wasActivated) {
+    suppressCellClickUntil = Date.now() + 250;
+    window.getSelection()?.removeAllRanges();
+    updateRangeSelectionVisual();
+    updateFocusStrip();
+  }
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const active = getActiveItem();
+  if (!active) return;
+  if (active.mergePickMode || active.selectedRange) {
+    active.mergePickMode = false;
+    active.selectedRange = null;
+    mergeHoverRect = null;
+    updateRangeSelectionVisual();
+    updateFocusStrip();
   }
 });
 

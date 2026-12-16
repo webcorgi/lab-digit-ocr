@@ -1310,12 +1310,34 @@ body.is-resizing-v * {
   border-color: var(--primary);
 }
 
+.tbl-tool-btn.is-merge-active {
+  background: #ef4444;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+.tbl-tool-btn.is-merge-active:hover:not(:disabled) {
+  background: #dc2626;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+
+.table-edit-bar.is-merge-picking {
+  background: #eff6ff;
+  border-bottom-color: #93c5fd;
+}
+
 .table-edit-tip {
   font-size: 0.65rem;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.table-edit-tip.is-highlight {
+  color: #1d4ed8;
+  font-weight: 700;
 }
 
 .table-wrap {
@@ -1491,6 +1513,30 @@ body.is-resizing-v * {
 
 .cell-td.is-selected {
   box-shadow: inset 0 0 0 2px var(--primary);
+  z-index: 2;
+}
+
+.sheet-table.is-selecting-cells,
+.sheet-table.is-selecting-cells * {
+  user-select: none !important;
+  cursor: cell !important;
+}
+
+.sheet-table.is-merge-picking td[data-r1],
+.sheet-table.is-merge-picking td[data-r1] * {
+  cursor: crosshair !important;
+  user-select: none !important;
+}
+
+.sheet-table td.is-in-range {
+  background: #dbeafe !important;
+  box-shadow: inset 0 0 0 1.5px #2563eb;
+  z-index: 2;
+}
+
+.sheet-table td.is-merge-preview {
+  background: rgba(59, 130, 246, 0.16) !important;
+  box-shadow: inset 0 0 0 1.5px #3b82f6;
   z-index: 2;
 }
 
