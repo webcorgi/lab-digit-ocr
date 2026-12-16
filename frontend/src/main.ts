@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { initAnalytics, trackEvent } from "./analytics";
 import { isTutorialDismissed, tutorial } from "./tutorial";
+import { LATEST_VERSION, SERVICE_CREATED_DATE, VERSION_HISTORY } from "./versionHistory";
 import type {
   ActiveLearningStats,
   CellResult,
@@ -153,6 +154,7 @@ interface AppState {
   health: HealthResponse | null;
   healthLoading: boolean;
   showSettings: boolean;
+  showVersionModal: boolean;
   mode: RecognitionMode;
   confidenceThreshold: number;
   items: BatchItem[];
@@ -340,6 +342,7 @@ const state: AppState = {
   health: null,
   healthLoading: true,
   showSettings: false,
+  showVersionModal: false,
   mode: "table",
   confidenceThreshold: 0.95,
   items: [],
@@ -3806,6 +3809,104 @@ function renderMobileBottomBar(active: BatchItem | null): string {
   `;
 }
 
+function renderVersionModalMarkup(): string {
+  if (!state.showVersionModal) return "";
+  const itemsHtml = VERSION_HISTORY.map((entry) => {
+    const badgeHtml =
+      entry.tag === "latest"
+        ? `<span class="ver-badge ver-badge-latest">최신</span>`
+        : entry.tag === "initial"
+          ? `<span class="ver-badge ver-badge-init">최초 제작</span>`
+          : "";
+    const changesHtml = entry.changes.map((c) => `<li>${esc(c)}</li>`).join("");
+    return `
+      <article class="ver-item ${entry.tag === "latest" ? "is-latest" : ""}">
+        <div class="ver-item-head">
+          <div class="ver-item-left">
+            <span class="ver-pill">${esc(entry.version)}</span>
+            ${badgeHtml}
+            <strong class="ver-item-title">${esc(entry.title)}</strong>
+          </div>
+          <time class="ver-item-date">${esc(entry.date)}</time>
+        </div>
+        <ul class="ver-change-list">${changesHtml}</ul>
+      </article>
+    `;
+  }).join("");
+
+  return `
+    <div class="ver-modal-backdrop" id="version-modal-backdrop">
+      <div class="ver-modal" id="version-modal" role="dialog" aria-modal="true" aria-labelledby="ver-modal-title">
+        <div class="ver-modal-head">
+          <div class="ver-modal-head-title">
+            <h2 id="ver-modal-title">버전관리</h2>
+            <span class="ver-head-pill">현재 ${esc(LATEST_VERSION.version)}</span>
+          </div>
+          <button type="button" class="ver-close-x" id="btn-close-version-modal" aria-label="버전관리 창 닫기">✕</button>
+        </div>
+        <div class="ver-summary-grid">
+          <div class="ver-sum-box">
+            <span class="ver-sum-lbl">최초 제작일</span>
+            <strong class="ver-sum-val">${esc(SERVICE_CREATED_DATE)}</strong>
+          </div>
+          <div class="ver-sum-box">
+            <span class="ver-sum-lbl">최근 업데이트</span>
+            <strong class="ver-sum-val">${esc(LATEST_VERSION.date)}</strong>
+          </div>
+          <div class="ver-sum-box">
+            <span class="ver-sum-lbl">누적 버전</span>
+            <strong class="ver-sum-val">${VERSION_HISTORY.length}개</strong>
+          </div>
+        </div>
+        <div class="ver-modal-body">
+          ${itemsHtml}
+        </div>
+        <div class="ver-modal-foot">
+          <span class="ver-foot-credit">실험지 표 → 엑셀 · made by 김규일</span>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-close-version-footer">닫기</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function bindVersionModalEvents(): void {
+  const backdrop = document.getElementById("version-modal-backdrop");
+  backdrop?.addEventListener("click", (e) => {
+    if (e.target === backdrop) closeVersionModal();
+  });
+  document.getElementById("btn-close-version-modal")?.addEventListener("click", closeVersionModal);
+  document.getElementById("btn-close-version-footer")?.addEventListener("click", closeVersionModal);
+}
+
+function syncVersionModal(): void {
+  const host = document.getElementById("version-modal-host");
+  if (host) {
+    host.innerHTML = renderVersionModalMarkup();
+    if (state.showVersionModal) {
+      bindVersionModalEvents();
+      document.getElementById("btn-close-version-modal")?.focus();
+    }
+  }
+  const fab = document.getElementById("btn-version-history");
+  if (fab) fab.setAttribute("aria-expanded", String(state.showVersionModal));
+}
+
+function openVersionModal(): void {
+  if (!state.authenticated) return;
+  closeTableContextMenu();
+  closeMobileDrawersIfNeeded();
+  state.showVersionModal = true;
+  trackEvent("version_modal_open", { version: LATEST_VERSION.version });
+  syncVersionModal();
+}
+
+function closeVersionModal(): void {
+  if (!state.showVersionModal) return;
+  state.showVersionModal = false;
+  syncVersionModal();
+}
+
 function render(): void {
   closeTableContextMenu();
   const root = document.getElementById("root");
@@ -3916,12 +4017,27 @@ function render(): void {
         ${renderRightSidebar(active)}
       </div>
 
+      <button
+        type="button"
+        class="version-fab"
+        id="btn-version-history"
+        title="버전별 업데이트 기록 보기"
+        aria-haspopup="dialog"
+        aria-expanded="${state.showVersionModal}"
+      >
+        <span class="version-fab-dot" aria-hidden="true"></span>
+        <span class="version-fab-label">버전관리</span>
+        <span class="version-fab-ver">${esc(LATEST_VERSION.version)}</span>
+      </button>
+
       ${renderMobileBottomBar(active)}
+      <div id="version-modal-host">${renderVersionModalMarkup()}</div>
     </div>
   `;
 
   if (active?.result) updateFocusStrip();
   bindEvents();
+  if (state.showVersionModal) bindVersionModalEvents();
 }
 
 function bindSplitResizer(): void {
@@ -4050,6 +4166,10 @@ function bindEvents(): void {
   bindSplitResizer();
 
   document.getElementById("btn-help-tutorial")?.addEventListener("click", () => openTutorial(0));
+  document.getElementById("btn-version-history")?.addEventListener("click", () => {
+    if (state.showVersionModal) closeVersionModal();
+    else openVersionModal();
+  });
 
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = !state.showSettings;
@@ -4895,6 +5015,10 @@ window.addEventListener("keydown", (e) => {
   const activeEl = document.activeElement;
 
   if (e.key === "Escape") {
+    if (state.showVersionModal) {
+      closeVersionModal();
+      return;
+    }
     closeTableContextMenu();
     if (isMobileViewport() && (state.layout.leftOpen || state.layout.rightOpen)) {
       setMobileDrawer(null);
@@ -4916,7 +5040,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (!active?.result || isNonTableFormControl(activeEl)) return;
+  if (state.showVersionModal || !active?.result || isNonTableFormControl(activeEl)) return;
 
   const mod = e.ctrlKey || e.metaKey;
   const lowerKey = e.key.toLowerCase();
