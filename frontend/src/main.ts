@@ -31,6 +31,11 @@ const LOCAL_BANK_KEY = "lab_ocr_learning_bank_v1";
 const LAYOUT_PREFS_KEY = "lab_ocr_layout_prefs_v2";
 const HEADER_TEMPLATES_KEY = "lab_ocr_header_templates_v1";
 const MAX_UNDO_HISTORY = 50;
+const MOBILE_BP = 900;
+
+function isMobileViewport(): boolean {
+  return window.innerWidth <= MOBILE_BP;
+}
 
 interface SampleSheetSpec {
   name: string;
@@ -247,11 +252,12 @@ function persistHeaderTemplates(templates: HeaderTemplate[]): void {
 }
 
 function loadLayoutPrefs(): LayoutPrefs {
+  const mobile = isMobileViewport();
   const defaults: LayoutPrefs = {
     headerOpen: true,
-    leftOpen: window.innerWidth >= 960,
-    rightOpen: window.innerWidth >= 1160,
-    topPanePct: 42,
+    leftOpen: !mobile && window.innerWidth >= 960,
+    rightOpen: !mobile && window.innerWidth >= 1160,
+    topPanePct: mobile ? 36 : 42,
     imageZoomPct: 100,
     imageFitMode: "width",
     includeSummaryRows: false,
@@ -261,9 +267,9 @@ function loadLayoutPrefs(): LayoutPrefs {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     return {
-      headerOpen: typeof parsed.headerOpen === "boolean" ? parsed.headerOpen : defaults.headerOpen,
-      leftOpen: typeof parsed.leftOpen === "boolean" ? parsed.leftOpen : defaults.leftOpen,
-      rightOpen: typeof parsed.rightOpen === "boolean" ? parsed.rightOpen : defaults.rightOpen,
+      headerOpen: mobile ? true : typeof parsed.headerOpen === "boolean" ? parsed.headerOpen : defaults.headerOpen,
+      leftOpen: mobile ? false : typeof parsed.leftOpen === "boolean" ? parsed.leftOpen : defaults.leftOpen,
+      rightOpen: mobile ? false : typeof parsed.rightOpen === "boolean" ? parsed.rightOpen : defaults.rightOpen,
       topPanePct:
         typeof parsed.topPanePct === "number"
           ? Math.max(12, Math.min(82, parsed.topPanePct))
@@ -285,9 +291,41 @@ function loadLayoutPrefs(): LayoutPrefs {
 
 function persistLayoutPrefs(): void {
   try {
+    if (isMobileViewport()) {
+      // Preserve desktop drawer open states while saving shared workspace prefs
+      let prev: Partial<LayoutPrefs> = {};
+      try {
+        const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
+        if (raw) prev = JSON.parse(raw) as Partial<LayoutPrefs>;
+      } catch {
+        // ignore
+      }
+      localStorage.setItem(
+        LAYOUT_PREFS_KEY,
+        JSON.stringify({
+          ...state.layout,
+          headerOpen: typeof prev.headerOpen === "boolean" ? prev.headerOpen : true,
+          leftOpen: typeof prev.leftOpen === "boolean" ? prev.leftOpen : true,
+          rightOpen: typeof prev.rightOpen === "boolean" ? prev.rightOpen : true,
+        })
+      );
+      return;
+    }
     localStorage.setItem(LAYOUT_PREFS_KEY, JSON.stringify(state.layout));
   } catch {
     // ignore storage quota overflow
+  }
+}
+
+function setMobileDrawer(panel: "left" | "right" | null): void {
+  state.layout.leftOpen = panel === "left";
+  state.layout.rightOpen = panel === "right";
+  applyLayoutClasses();
+}
+
+function closeMobileDrawersIfNeeded(): void {
+  if (isMobileViewport() && (state.layout.leftOpen || state.layout.rightOpen)) {
+    setMobileDrawer(null);
   }
 }
 
@@ -352,11 +390,14 @@ function setToast(type: "ok" | "err", text: string): void {
 }
 
 function applyLayoutClasses(): void {
+  const mobile = isMobileViewport();
+  const drawerOpen = mobile && (state.layout.leftOpen || state.layout.rightOpen);
   const shell = document.getElementById("app-shell");
   if (shell) {
-    shell.classList.toggle("is-header-collapsed", !state.layout.headerOpen);
+    shell.classList.toggle("is-header-collapsed", !mobile && !state.layout.headerOpen);
     shell.classList.toggle("is-left-collapsed", !state.layout.leftOpen);
     shell.classList.toggle("is-right-collapsed", !state.layout.rightOpen);
+    shell.classList.toggle("has-mobile-drawer", drawerOpen);
   }
   const topPane = document.getElementById("top-image-pane");
   if (topPane) {
@@ -382,6 +423,13 @@ function applyLayoutClasses(): void {
     rBtn.setAttribute("aria-expanded", String(state.layout.rightOpen));
     rBtn.title = state.layout.rightOpen ? "오른쪽 인식 결과 접기" : "오른쪽 인식 결과 열기";
     rBtn.innerHTML = state.layout.rightOpen ? "▶" : "◀";
+  }
+  document.getElementById("btn-mob-nav-left")?.classList.toggle("is-active", mobile && state.layout.leftOpen);
+  document.getElementById("btn-mob-nav-right")?.classList.toggle("is-active", mobile && state.layout.rightOpen);
+  document.getElementById("btn-mob-hdr-menu")?.setAttribute("aria-expanded", String(mobile && state.layout.leftOpen));
+  const mobPaneBtn = document.getElementById("btn-mob-pane-toggle");
+  if (mobPaneBtn) {
+    mobPaneBtn.textContent = state.layout.topPanePct <= 24 ? "사진 확대" : "표 크게";
   }
   const stage = document.getElementById("overlay-stage");
   if (stage) {
@@ -2291,18 +2339,36 @@ function deleteHeaderTemplate(templateId: string): void {
 
 function closeTableContextMenu(): void {
   document.getElementById("table-ctx-menu")?.remove();
+  document.getElementById("table-ctx-backdrop")?.remove();
 }
 
 function openTableContextMenu(
   clientX: number,
   clientY: number,
-  items: Array<{ label: string; disabled?: boolean; danger?: boolean; action?: () => void; divider?: boolean }>
+  items: Array<{ label: string; disabled?: boolean; danger?: boolean; action?: () => void; divider?: boolean }>,
+  mobileTitle?: string
 ): void {
   closeTableContextMenu();
+  const mobile = isMobileViewport();
+  if (mobile) {
+    const backdrop = document.createElement("div");
+    backdrop.id = "table-ctx-backdrop";
+    backdrop.className = "table-ctx-backdrop";
+    backdrop.addEventListener("click", closeTableContextMenu);
+    document.body.appendChild(backdrop);
+  }
+
   const menu = document.createElement("div");
   menu.id = "table-ctx-menu";
-  menu.className = "table-ctx-menu";
+  menu.className = `table-ctx-menu${mobile ? " is-mobile-sheet" : ""}`;
   menu.setAttribute("role", "menu");
+
+  if (mobile && mobileTitle) {
+    const titleEl = document.createElement("div");
+    titleEl.className = "table-ctx-title";
+    titleEl.textContent = mobileTitle;
+    menu.appendChild(titleEl);
+  }
 
   for (const item of items) {
     if (item.divider) {
@@ -2327,12 +2393,26 @@ function openTableContextMenu(
     menu.appendChild(btn);
   }
 
+  if (mobile) {
+    const sep = document.createElement("div");
+    sep.className = "table-ctx-sep";
+    menu.appendChild(sep);
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "table-ctx-item is-cancel";
+    cancelBtn.textContent = "닫기";
+    cancelBtn.addEventListener("click", closeTableContextMenu);
+    menu.appendChild(cancelBtn);
+  }
+
   document.body.appendChild(menu);
-  const rect = menu.getBoundingClientRect();
-  const left = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
-  const top = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
+  if (!mobile) {
+    const rect = menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
 }
 
 function deleteManualCell(cellId: string): void {
@@ -2368,6 +2448,10 @@ function updateFocusStrip(): void {
   const sel = active.cells.find((c) => c.cell_id === active.selectedCellId);
   if (!sel) {
     strip.innerHTML = `<div class="empty-hint">표의 셀이나 이미지 칸을 클릭하세요.</div>`;
+    const mobBarEmpty = document.getElementById("mobile-cell-bar");
+    if (mobBarEmpty) {
+      mobBarEmpty.innerHTML = `<span class="mob-cell-empty">표에서 숫자를 탭해 수정하거나 행·열 번호를 탭해 편집하세요</span>`;
+    }
     return;
   }
   const pending = isCellPendingReview(sel);
@@ -2521,6 +2605,43 @@ function updateFocusStrip(): void {
     sel.exclude_from_training = (ev.target as HTMLInputElement).checked;
     syncCellVisual(sel);
   });
+
+  // Sync mobile inline selected-cell bar (crop preview + 1-tap confirm/clear/detail)
+  const mobBar = document.getElementById("mobile-cell-bar");
+  if (mobBar) {
+    const mobCrop = sel.crop_base64
+      ? `<button type="button" class="mob-cell-crop-btn" id="btn-mob-cell-crop" title="원본 크게 보기"><img src="${sel.crop_base64}" alt="선택 칸 원본" class="mob-cell-crop-img" /></button>`
+      : "";
+    const mobPrimaryAct = pending
+      ? `<button type="button" class="btn btn-success btn-xs mob-act-pill" id="btn-mob-cell-confirm">✓ 맞음</button>
+         <button type="button" class="btn btn-ghost btn-xs mob-act-pill" id="btn-mob-cell-clear">비우기</button>`
+      : confirmed
+        ? `<span class="mob-ok-tag">✓ 확인</span>
+           <button type="button" class="btn btn-ghost btn-xs mob-act-pill" id="btn-mob-cell-unconfirm">취소</button>`
+        : isMerged
+          ? `<button type="button" class="btn btn-primary btn-xs mob-act-pill" id="btn-mob-cell-split">⊞ 나누기</button>`
+          : sel.text.trim() !== ""
+            ? `<button type="button" class="btn btn-ghost btn-xs mob-act-pill" id="btn-mob-cell-clear">비우기</button>`
+            : "";
+    mobBar.innerHTML = `
+      <div class="mob-cell-left">
+        <span class="focus-coord mono">${sel.row + 1}행 ${sel.col + 1}열${spanLabel}</span>
+        ${mobCrop}
+        <span class="mob-cell-status ${statusCls}">${pending ? `${Math.round(sel.confidence * 100)}% 확인` : esc(sel.text || "빈 칸")}</span>
+      </div>
+      <div class="mob-cell-right">
+        ${mobPrimaryAct}
+        <button type="button" class="btn btn-ghost btn-xs mob-act-pill" id="btn-mob-cell-detail" aria-label="선택 셀 상세 열기">상세</button>
+      </div>
+    `;
+    document.getElementById("btn-mob-cell-confirm")?.addEventListener("click", () => confirmCell(sel.cell_id, true));
+    document.getElementById("btn-mob-cell-unconfirm")?.addEventListener("click", () => unconfirmCell(sel.cell_id));
+    document.getElementById("btn-mob-cell-clear")?.addEventListener("click", () => clearCellValue(sel.cell_id));
+    document.getElementById("btn-mob-cell-split")?.addEventListener("click", () => splitMergedCell(sel.cell_id));
+    const openDetail = () => setMobileDrawer("right");
+    document.getElementById("btn-mob-cell-detail")?.addEventListener("click", openDetail);
+    document.getElementById("btn-mob-cell-crop")?.addEventListener("click", openDetail);
+  }
 }
 
 function getAllEditedEntries(): Array<{ item: BatchItem; cell: CellResult }> {
@@ -2557,6 +2678,25 @@ function updateSummaryChips(): void {
   }
   if (confirmAllBtn) {
     confirmAllBtn.disabled = lowN === 0;
+  }
+  const mobNextBtn = document.getElementById("btn-mob-nav-next") as HTMLButtonElement | null;
+  if (mobNextBtn) {
+    mobNextBtn.disabled = lowN === 0;
+    mobNextBtn.classList.toggle("is-warn", lowN > 0);
+  }
+  document.querySelectorAll<HTMLElement>("[data-mob-low]").forEach((el) => {
+    el.textContent = lowN > 0 ? String(lowN) : "";
+    el.hidden = lowN === 0;
+  });
+  const mobNextLbl = document.getElementById("mob-nav-next-lbl");
+  if (mobNextLbl) {
+    mobNextLbl.textContent = lowN > 0 ? "다음 확인" : "확인 완료";
+  }
+  const mobConfirmBtn = document.getElementById("btn-mob-nav-confirm") as HTMLButtonElement | null;
+  if (mobConfirmBtn) {
+    const canConfirm = Boolean(sel && isCellPendingReview(sel));
+    mobConfirmBtn.disabled = !canConfirm;
+    mobConfirmBtn.classList.toggle("is-ready", canConfirm);
   }
   updateAutoSyncIndicator();
   if (active) {
@@ -2902,8 +3042,21 @@ function renderLeftSidebar(active: BatchItem | null): string {
 
   return `
     <aside class="sidebar sidebar-left" id="left-sidebar" aria-label="도구 사이드바">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">도구 · 사진 목록</span>
+        <button type="button" class="mobile-drawer-close" id="btn-close-left-drawer" aria-label="도구 메뉴 닫기">✕</button>
+      </div>
       <div class="sb-inner">
         ${settingsHtml}
+
+        <div class="sb-section mobile-only-section">
+          <div class="sb-sec-title">인식 모드</div>
+          <div class="segmented mobile-seg" role="group" aria-label="모바일 인식 모드">
+            <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표 (글자·숫자)</button>
+            <button type="button" class="seg-btn ${state.mode === "digits_only" ? "active" : ""}" data-mode="digits_only">숫자만</button>
+            <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
+          </div>
+        </div>
 
         <div class="sb-section">
           <div class="sb-sec-head">
@@ -2916,6 +3069,7 @@ function renderLeftSidebar(active: BatchItem | null): string {
           </div>
           <div class="sb-btn-row">
             <button type="button" class="btn btn-primary btn-xs flex-1" id="btn-add-more">+ 사진 추가</button>
+            <button type="button" class="btn btn-ghost btn-xs mobile-camera-btn" id="btn-camera-sb">📷 촬영</button>
             ${totalCount === 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-sample-batch-sb">샘플 2장</button>` : ""}
           </div>
           ${
@@ -3030,6 +3184,10 @@ function renderRightSidebar(active: BatchItem | null): string {
 
   return `
     <aside class="sidebar sidebar-right" id="right-sidebar" aria-label="인식 결과 사이드바">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">인식 결과 · 상세</span>
+        <button type="button" class="mobile-drawer-close" id="btn-close-right-drawer" aria-label="결과 패널 닫기">✕</button>
+      </div>
       <div class="sb-inner">
         <div class="sb-section">
           <div class="sb-sec-title">인식 결과 요약</div>
@@ -3185,6 +3343,7 @@ function renderCenterStage(active: BatchItem | null): string {
           <p class="drop-title">실험지 사진을 올려주세요 (회전 자동 보정)</p>
           <p class="drop-hint">위쪽 원본 이미지와 아래쪽 숫자 수정 표를 한 화면에서 보며 바로 수정할 수 있습니다 (최대 50장 · Ctrl+V)</p>
           <div class="drop-actions">
+            <button type="button" class="btn btn-primary btn-sm mobile-camera-btn" id="btn-pick-camera">📷 카메라 촬영</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-pick-file">사진 선택 (여러 장 가능)</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-sample-batch">샘플 2장 체험</button>
           </div>
@@ -3359,9 +3518,12 @@ function renderCenterStage(active: BatchItem | null): string {
       const editorHtml = useTextarea
         ? `<textarea class="cell-textarea" rows="${Math.min(2, Math.max(1, cell.text.split("\n").length))}"
             data-edit-cell="${esc(cell.cell_id)}" data-row="${r}" data-col="${c}"
+            enterkeyhint="next" autocomplete="off"
             aria-label="${r + 1}행 ${c + 1}열">${esc(cell.text)}</textarea>`
         : `<input type="text" class="${inputCls}" data-edit-cell="${esc(cell.cell_id)}"
-            data-row="${r}" data-col="${c}" value="${esc(cell.text)}" aria-label="${r + 1}행 ${c + 1}열" />`;
+            data-row="${r}" data-col="${c}" value="${esc(cell.text)}"
+            inputmode="${isNum ? "decimal" : "text"}" enterkeyhint="next" autocomplete="off"
+            aria-label="${r + 1}행 ${c + 1}열" />`;
 
       const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${
         cell.is_ditto
@@ -3425,6 +3587,7 @@ function renderCenterStage(active: BatchItem | null): string {
           <span class="micro-tool-lbl mono" id="zoom-label">${state.layout.imageFitMode === "contain" ? "전체" : `${state.layout.imageZoomPct}%`}</span>
           <button type="button" class="micro-tool-btn" id="btn-zoom-in" title="이미지 확대">+</button>
           <button type="button" class="micro-tool-btn" id="btn-zoom-fit" title="화면 맞춤 전환">${state.layout.imageFitMode === "contain" ? "폭맞춤" : "전체맞춤"}</button>
+          <button type="button" class="micro-tool-btn mobile-only-tool" id="btn-mob-pane-toggle" title="사진·표 비율 빠르게 전환">${state.layout.topPanePct <= 24 ? "사진 확대" : "표 크게"}</button>
         </div>
         <div class="image-scroller" id="image-scroller">
           <div class="overlay-stage ${state.layout.imageFitMode === "contain" ? "fit-contain" : ""}" id="overlay-stage" style="${stageStyle}">
@@ -3446,6 +3609,7 @@ function renderCenterStage(active: BatchItem | null): string {
       </div>
 
       <section class="bottom-table-pane" id="bottom-table-pane">
+        <div class="mobile-cell-bar" id="mobile-cell-bar"></div>
         <div class="table-edit-bar ${active.mergePickMode ? "is-merge-picking" : ""}" id="table-edit-bar">
           <div class="table-edit-tools">
             <button type="button" class="tbl-tool-btn tbl-tool-icon" id="btn-undo" ${canUndo ? "" : "disabled"} title="${canUndo ? `실행 취소: ${esc(lastUndoLbl)} (Ctrl+Z)` : "실행 취소 (Ctrl+Z)"}" aria-label="실행 취소">↶</button>
@@ -3468,6 +3632,7 @@ function renderCenterStage(active: BatchItem | null): string {
             <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-col" ${canDelCol ? "" : "disabled"} title="선택한 열 통째 삭제">− 열</button>
             <span class="tbl-tool-sep" aria-hidden="true"></span>
             <button type="button" class="tbl-tool-btn" id="btn-fill-down" title="선택 영역의 첫 행 값(또는 위 칸 값)으로 아래로 채우기 (Ctrl+D)">↓ 채우기</button>
+            <button type="button" class="tbl-tool-btn" id="btn-clear-sel" title="선택한 칸(또는 영역) 비우기 (Delete)">⌫ 비우기</button>
           </div>
           <span class="table-edit-tip ${active.mergePickMode || mergeableRange ? "is-highlight" : ""}" id="table-edit-tip">${editTipText}</span>
         </div>
@@ -3550,6 +3715,15 @@ function openTutorial(startIndex = 0): void {
   tutorial.start(
     {
       ensurePanelOpen: (panel) => {
+        if (isMobileViewport()) {
+          if (panel === "left") setMobileDrawer("left");
+          else if (panel === "right") setMobileDrawer("right");
+          else if (panel === "header") {
+            state.layout.headerOpen = true;
+            setMobileDrawer(null);
+          }
+          return;
+        }
         if (panel === "header" && !state.layout.headerOpen) {
           state.layout.headerOpen = true;
           applyLayoutClasses();
@@ -3561,9 +3735,72 @@ function openTutorial(startIndex = 0): void {
           applyLayoutClasses();
         }
       },
+      onClose: () => {
+        closeMobileDrawersIfNeeded();
+      },
     },
     startIndex
   );
+}
+
+function renderMobileBottomBar(active: BatchItem | null): string {
+  const doneCount = state.items.filter((x) => x.status === "done" && x.result).length;
+  const totalCount = state.items.length;
+
+  if (!active?.result) {
+    return `
+      <nav class="mobile-bottom-bar" id="mobile-bottom-bar" aria-label="모바일 빠른 메뉴">
+        <button type="button" class="mob-nav-btn is-primary" id="btn-mob-cam">
+          <span class="mob-nav-ico">📷</span>
+          <span class="mob-nav-lbl">사진 찍기</span>
+        </button>
+        <button type="button" class="mob-nav-btn" id="btn-mob-pick">
+          <span class="mob-nav-ico">🖼️</span>
+          <span class="mob-nav-lbl">앨범 선택</span>
+        </button>
+        <button type="button" class="mob-nav-btn" id="btn-mob-sample">
+          <span class="mob-nav-ico">✨</span>
+          <span class="mob-nav-lbl">샘플 2장</span>
+        </button>
+        <button type="button" class="mob-nav-btn ${state.layout.leftOpen ? "is-active" : ""}" id="btn-mob-nav-left">
+          <span class="mob-nav-ico">☰</span>
+          <span class="mob-nav-lbl">도구</span>
+          ${totalCount > 0 ? `<span class="mob-nav-badge">${totalCount}</span>` : ""}
+        </button>
+      </nav>
+    `;
+  }
+
+  const lowN = active.cells.filter((c) => isCellPendingReview(c)).length;
+  const selCell = active.cells.find((c) => c.cell_id === active.selectedCellId) ?? null;
+  const selPending = Boolean(selCell && isCellPendingReview(selCell));
+
+  return `
+    <nav class="mobile-bottom-bar" id="mobile-bottom-bar" aria-label="모바일 빠른 작업 바">
+      <button type="button" class="mob-nav-btn ${state.layout.leftOpen ? "is-active" : ""}" id="btn-mob-nav-left">
+        <span class="mob-nav-ico">☰</span>
+        <span class="mob-nav-lbl">사진·도구</span>
+        ${totalCount > 0 ? `<span class="mob-nav-badge">${totalCount}</span>` : ""}
+      </button>
+      <button type="button" class="mob-nav-btn ${lowN > 0 ? "is-warn" : ""}" id="btn-mob-nav-next" ${lowN === 0 ? "disabled" : ""}>
+        <span class="mob-nav-ico">🔎</span>
+        <span class="mob-nav-lbl" id="mob-nav-next-lbl">${lowN > 0 ? "다음 확인" : "확인 완료"}</span>
+        <span class="mob-nav-badge is-warn-badge" data-mob-low ${lowN === 0 ? "hidden" : ""}>${lowN > 0 ? lowN : ""}</span>
+      </button>
+      <button type="button" class="mob-nav-btn ${selPending ? "is-ready" : ""}" id="btn-mob-nav-confirm" ${selPending ? "" : "disabled"}>
+        <span class="mob-nav-ico">✓</span>
+        <span class="mob-nav-lbl">맞음 확인</span>
+      </button>
+      <button type="button" class="mob-nav-btn ${state.layout.rightOpen ? "is-active" : ""}" id="btn-mob-nav-right">
+        <span class="mob-nav-ico">📊</span>
+        <span class="mob-nav-lbl">상세·양식</span>
+      </button>
+      <button type="button" class="mob-nav-btn is-success" id="btn-mob-nav-export" ${state.exporting ? "disabled" : ""}>
+        <span class="mob-nav-ico">⬇</span>
+        <span class="mob-nav-lbl">${state.exporting ? "생성 중" : doneCount > 1 ? `엑셀(${doneCount})` : "엑셀 저장"}</span>
+      </button>
+    </nav>
+  `;
 }
 
 function render(): void {
@@ -3579,21 +3816,33 @@ function render(): void {
   }
 
   const active = getActiveItem();
+  const mobile = isMobileViewport();
+  const drawerOpen = mobile && (state.layout.leftOpen || state.layout.rightOpen);
   const shellCls = [
     "app-shell",
-    !state.layout.headerOpen ? "is-header-collapsed" : "",
+    !mobile && !state.layout.headerOpen ? "is-header-collapsed" : "",
     !state.layout.leftOpen ? "is-left-collapsed" : "",
     !state.layout.rightOpen ? "is-right-collapsed" : "",
+    drawerOpen ? "has-mobile-drawer" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   root.innerHTML = `
-    <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+    <input id="file-input" type="file" accept="image/*" multiple hidden />
+    <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
     <div class="${shellCls}" id="app-shell">
       <header class="header" id="app-header">
         <div class="header-inner">
           <div class="brand">
+            <button
+              type="button"
+              class="btn btn-icon-xs mobile-only-btn"
+              id="btn-mob-hdr-menu"
+              title="사진 목록 및 도구 열기"
+              aria-label="메뉴 열기"
+              aria-expanded="${mobile && state.layout.leftOpen}"
+            >☰</button>
             <div class="brand-mark" aria-hidden="true">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
                 <rect x="3" y="3" width="18" height="18" rx="3"/>
@@ -3602,12 +3851,14 @@ function render(): void {
                 <line x1="10" y1="3" x2="10" y2="21"/>
               </svg>
             </div>
-            <h1 class="brand-title">실험지 표 → 엑셀</h1>
-            <span class="brand-credit">made by 김규일</span>
+            <div class="brand-text">
+              <h1 class="brand-title">실험지 표 → 엑셀</h1>
+              <span class="brand-credit">made by 김규일</span>
+            </div>
           </div>
 
           <div class="header-right">
-            <div class="segmented" role="group" aria-label="인식 모드">
+            <div class="segmented header-seg-desktop" role="group" aria-label="인식 모드">
               <button type="button" class="seg-btn ${state.mode === "table" ? "active" : ""}" data-mode="table">표 (글자·숫자)</button>
               <button type="button" class="seg-btn ${state.mode === "digits_only" ? "active" : ""}" data-mode="digits_only">숫자만</button>
               <button type="button" class="seg-btn ${state.mode === "single_sequence" ? "active" : ""}" data-mode="single_sequence">단일 줄</button>
@@ -3615,7 +3866,7 @@ function render(): void {
             ${renderStatusDot()}
             <button type="button" class="btn btn-icon-xs btn-help-dot" id="btn-help-tutorial" title="사용 방법 튜토리얼 보기" aria-label="사용 방법 튜토리얼">?</button>
             <button type="button" class="btn btn-icon-xs" id="btn-settings" title="API 및 판정 기준 설정" aria-label="설정">⚙</button>
-            <button type="button" class="btn btn-icon-xs" id="btn-toggle-header" title="헤더 접기" aria-label="헤더 접기" aria-expanded="${state.layout.headerOpen}">▲</button>
+            <button type="button" class="btn btn-icon-xs desktop-only-btn" id="btn-toggle-header" title="헤더 접기" aria-label="헤더 접기" aria-expanded="${state.layout.headerOpen}">▲</button>
           </div>
         </div>
       </header>
@@ -3634,6 +3885,7 @@ function render(): void {
       }
 
       <div class="body-frame" id="drop-surface">
+        <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop" aria-hidden="true"></div>
         ${renderLeftSidebar(active)}
 
         <main class="center-column">
@@ -3660,6 +3912,8 @@ function render(): void {
 
         ${renderRightSidebar(active)}
       </div>
+
+      ${renderMobileBottomBar(active)}
     </div>
   `;
 
@@ -3674,15 +3928,15 @@ function bindSplitResizer(): void {
   if (!handle || !workspace || !topPane) return;
 
   const onPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
+    if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
     e.preventDefault();
     handle.setPointerCapture(e.pointerId);
     handle.classList.add("is-dragging");
     document.body.classList.add("is-resizing-v");
 
     const wsRect = workspace.getBoundingClientRect();
-    const minPx = 88;
-    const maxPx = Math.max(minPx + 40, wsRect.height - 110);
+    const minPx = isMobileViewport() ? 68 : 88;
+    const maxPx = Math.max(minPx + 40, wsRect.height - (isMobileViewport() ? 140 : 110));
 
     const onPointerMove = (ev: PointerEvent) => {
       const relY = Math.max(minPx, Math.min(maxPx, ev.clientY - wsRect.top));
@@ -3702,7 +3956,7 @@ function bindSplitResizer(): void {
       handle.removeEventListener("pointermove", onPointerMove);
       handle.removeEventListener("pointerup", onPointerUp);
       handle.removeEventListener("pointercancel", onPointerUp);
-      persistLayoutPrefs();
+      applyLayoutClasses();
     };
 
     handle.addEventListener("pointermove", onPointerMove);
@@ -3712,7 +3966,7 @@ function bindSplitResizer(): void {
 
   handle.addEventListener("pointerdown", onPointerDown);
   handle.addEventListener("dblclick", () => {
-    state.layout.topPanePct = 42;
+    state.layout.topPanePct = isMobileViewport() ? 36 : 42;
     applyLayoutClasses();
   });
 }
@@ -3721,8 +3975,17 @@ function bindEvents(): void {
   const fileInput = document.getElementById("file-input") as HTMLInputElement | null;
   fileInput?.addEventListener("change", () => {
     if (fileInput.files?.length) {
+      closeMobileDrawersIfNeeded();
       void enqueueFiles(fileInput.files);
       fileInput.value = "";
+    }
+  });
+  const cameraInput = document.getElementById("camera-input") as HTMLInputElement | null;
+  cameraInput?.addEventListener("change", () => {
+    if (cameraInput.files?.length) {
+      closeMobileDrawersIfNeeded();
+      void enqueueFiles(cameraInput.files);
+      cameraInput.value = "";
     }
   });
 
@@ -3735,16 +3998,32 @@ function bindEvents(): void {
     state.layout.headerOpen = true;
     applyLayoutClasses();
   });
-  document.getElementById("btn-toggle-left")?.addEventListener("click", () => {
-    state.layout.leftOpen = !state.layout.leftOpen;
-    applyLayoutClasses();
-  });
-  document.getElementById("btn-toggle-right")?.addEventListener("click", () => {
-    state.layout.rightOpen = !state.layout.rightOpen;
-    applyLayoutClasses();
-  });
+  const toggleLeftSidebar = () => {
+    if (isMobileViewport()) {
+      setMobileDrawer(state.layout.leftOpen ? null : "left");
+    } else {
+      state.layout.leftOpen = !state.layout.leftOpen;
+      applyLayoutClasses();
+    }
+  };
+  const toggleRightSidebar = () => {
+    if (isMobileViewport()) {
+      setMobileDrawer(state.layout.rightOpen ? null : "right");
+    } else {
+      state.layout.rightOpen = !state.layout.rightOpen;
+      applyLayoutClasses();
+    }
+  };
+  document.getElementById("btn-toggle-left")?.addEventListener("click", toggleLeftSidebar);
+  document.getElementById("btn-toggle-right")?.addEventListener("click", toggleRightSidebar);
+  document.getElementById("btn-mob-hdr-menu")?.addEventListener("click", toggleLeftSidebar);
+  document.getElementById("btn-mob-nav-left")?.addEventListener("click", toggleLeftSidebar);
+  document.getElementById("btn-mob-nav-right")?.addEventListener("click", toggleRightSidebar);
+  document.getElementById("btn-close-left-drawer")?.addEventListener("click", () => setMobileDrawer(null));
+  document.getElementById("btn-close-right-drawer")?.addEventListener("click", () => setMobileDrawer(null));
+  document.getElementById("mobile-drawer-backdrop")?.addEventListener("click", () => setMobileDrawer(null));
 
-  // Image zoom / fit controls
+  // Image zoom / fit / mobile pane preset controls
   document.getElementById("btn-zoom-in")?.addEventListener("click", () => {
     state.layout.imageFitMode = "width";
     state.layout.imageZoomPct = Math.min(240, state.layout.imageZoomPct + 20);
@@ -3760,6 +4039,10 @@ function bindEvents(): void {
     if (state.layout.imageFitMode === "width") state.layout.imageZoomPct = 100;
     applyLayoutClasses();
   });
+  document.getElementById("btn-mob-pane-toggle")?.addEventListener("click", () => {
+    state.layout.topPanePct = state.layout.topPanePct <= 24 ? 42 : 20;
+    applyLayoutClasses();
+  });
 
   bindSplitResizer();
 
@@ -3767,9 +4050,14 @@ function bindEvents(): void {
 
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     state.showSettings = !state.showSettings;
-    if (state.showSettings && !state.layout.leftOpen) {
-      state.layout.leftOpen = true;
-      persistLayoutPrefs();
+    if (state.showSettings) {
+      if (isMobileViewport()) {
+        state.layout.leftOpen = true;
+        state.layout.rightOpen = false;
+      } else if (!state.layout.leftOpen) {
+        state.layout.leftOpen = true;
+        persistLayoutPrefs();
+      }
     }
     render();
   });
@@ -3815,6 +4103,7 @@ function bindEvents(): void {
       const next = btn.dataset.mode as RecognitionMode;
       if (state.mode === next) return;
       state.mode = next;
+      closeMobileDrawersIfNeeded();
       if (state.items.length) await rerunAllItems();
       else render();
     });
@@ -3841,15 +4130,24 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-pick-file")?.addEventListener("click", () => fileInput?.click());
+  document.getElementById("btn-pick-camera")?.addEventListener("click", () => cameraInput?.click());
   document.getElementById("btn-add-more")?.addEventListener("click", () => fileInput?.click());
-  document.getElementById("btn-reset-all")?.addEventListener("click", resetAll);
+  document.getElementById("btn-camera-sb")?.addEventListener("click", () => cameraInput?.click());
+  document.getElementById("btn-mob-cam")?.addEventListener("click", () => cameraInput?.click());
+  document.getElementById("btn-mob-pick")?.addEventListener("click", () => fileInput?.click());
+  document.getElementById("btn-reset-all")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    resetAll();
+  });
 
   const runSampleBatch = async () => {
+    closeMobileDrawersIfNeeded();
     const files = await Promise.all(SAMPLE_SHEETS.map((s) => buildSampleFile(s)));
     await enqueueFiles(files);
   };
   document.getElementById("btn-sample-batch")?.addEventListener("click", () => void runSampleBatch());
   document.getElementById("btn-sample-batch-sb")?.addEventListener("click", () => void runSampleBatch());
+  document.getElementById("btn-mob-sample")?.addEventListener("click", () => void runSampleBatch());
 
   document.querySelectorAll<HTMLElement>("[data-select-item]").forEach((el) => {
     el.addEventListener("click", (e) => {
@@ -3860,7 +4158,10 @@ function bindEvents(): void {
         if (prev) prev.mergePickMode = false;
         mergeHoverRect = null;
         state.activeItemId = id;
+        closeMobileDrawersIfNeeded();
         render();
+      } else {
+        closeMobileDrawersIfNeeded();
       }
     });
   });
@@ -3882,8 +4183,14 @@ function bindEvents(): void {
     await processQueue();
   });
 
-  document.getElementById("btn-rot-ccw")?.addEventListener("click", () => void rotateActiveItem(90));
-  document.getElementById("btn-rot-cw")?.addEventListener("click", () => void rotateActiveItem(-90));
+  document.getElementById("btn-rot-ccw")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    void rotateActiveItem(90);
+  });
+  document.getElementById("btn-rot-cw")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    void rotateActiveItem(-90);
+  });
 
   document.getElementById("sheet-title-input")?.addEventListener("input", (e) => {
     const active = getActiveItem();
@@ -3904,19 +4211,49 @@ function bindEvents(): void {
     });
   });
 
-  document.getElementById("btn-jump-review")?.addEventListener("click", jumpToNextReviewCell);
+  document.getElementById("btn-jump-review")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    jumpToNextReviewCell();
+  });
+  document.getElementById("btn-mob-nav-next")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    jumpToNextReviewCell();
+  });
   document.getElementById("btn-confirm-active-cell")?.addEventListener("click", () => {
     const active = getActiveItem();
     if (active?.selectedCellId) confirmCell(active.selectedCellId, true);
   });
-  document.getElementById("btn-confirm-all-review")?.addEventListener("click", confirmAllRemainingReviewCells);
+  document.getElementById("btn-mob-nav-confirm")?.addEventListener("click", () => {
+    const active = getActiveItem();
+    if (active?.selectedCellId) confirmCell(active.selectedCellId, true);
+  });
+  document.getElementById("btn-confirm-all-review")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    confirmAllRemainingReviewCells();
+  });
   document.getElementById("btn-toggle-focus")?.addEventListener("click", () => {
     state.onlyReviewFocus = !state.onlyReviewFocus;
+    closeMobileDrawersIfNeeded();
     render();
   });
-  document.getElementById("btn-copy-tsv")?.addEventListener("click", () => void copyCurrentTable());
-  document.getElementById("btn-export-single")?.addEventListener("click", () => void handleDownloadSingleExcel());
-  document.getElementById("btn-export-batch")?.addEventListener("click", () => void handleDownloadBatchExcel());
+  document.getElementById("btn-copy-tsv")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    void copyCurrentTable();
+  });
+  document.getElementById("btn-export-single")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    void handleDownloadSingleExcel();
+  });
+  document.getElementById("btn-export-batch")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    void handleDownloadBatchExcel();
+  });
+  document.getElementById("btn-mob-nav-export")?.addEventListener("click", () => {
+    closeMobileDrawersIfNeeded();
+    const doneN = state.items.filter((x) => x.status === "done" && x.result).length;
+    if (doneN > 1) void handleDownloadBatchExcel();
+    else void handleDownloadSingleExcel();
+  });
   document.getElementById("chk-excel-summary")?.addEventListener("change", (e) => {
     state.layout.includeSummaryRows = (e.target as HTMLInputElement).checked;
     persistLayoutPrefs();
@@ -3952,7 +4289,10 @@ function bindEvents(): void {
   });
   document.getElementById("btn-apply-tpl")?.addEventListener("click", () => {
     const sel = (document.getElementById("tpl-select") as HTMLSelectElement | null)?.value || state.selectedTemplateId;
-    if (sel) applyHeaderTemplate(sel);
+    if (sel) {
+      closeMobileDrawersIfNeeded();
+      applyHeaderTemplate(sel);
+    }
   });
   document.getElementById("btn-delete-tpl")?.addEventListener("click", () => {
     const sel = (document.getElementById("tpl-select") as HTMLSelectElement | null)?.value || state.selectedTemplateId;
@@ -3974,6 +4314,7 @@ function bindEvents(): void {
   document.getElementById("btn-ins-col-right")?.addEventListener("click", () => insertColRelative("right"));
   document.getElementById("btn-del-col")?.addEventListener("click", deleteSelectedCols);
   document.getElementById("btn-fill-down")?.addEventListener("click", fillDownSelection);
+  document.getElementById("btn-clear-sel")?.addEventListener("click", clearSelectedRange);
 
   document.querySelectorAll<HTMLButtonElement>("[data-insert-row]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -3995,39 +4336,110 @@ function bindEvents(): void {
 
   const sheetTable = document.querySelector<HTMLElement>(".sheet-table");
   if (sheetTable) {
+    const openRowHdrMenu = (r: number, clientX: number, clientY: number) => {
+      const active = getActiveItem();
+      if (!active?.result) return;
+      openTableContextMenu(
+        clientX,
+        clientY,
+        [
+          { label: `↑ ${r + 1}행 위에 행 삽입`, action: () => insertRowAt(r) },
+          { label: `↓ ${r + 1}행 아래에 행 삽입`, action: () => insertRowAt(r + 1) },
+          { label: "", divider: true },
+          {
+            label: `✕ ${r + 1}행 삭제`,
+            danger: true,
+            disabled: active.result.rows <= 1,
+            action: () => deleteRowRange(r, r),
+          },
+        ],
+        `${r + 1}행 편집`
+      );
+    };
+    const openColHdrMenu = (c: number, clientX: number, clientY: number) => {
+      const active = getActiveItem();
+      if (!active?.result) return;
+      openTableContextMenu(
+        clientX,
+        clientY,
+        [
+          { label: `← ${c + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(c) },
+          { label: `→ ${c + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(c + 1) },
+          { label: "", divider: true },
+          {
+            label: `✕ ${c + 1}열 삭제`,
+            danger: true,
+            disabled: active.result.cols <= 1,
+            action: () => deleteColRange(c, c),
+          },
+        ],
+        `${c + 1}열 편집`
+      );
+    };
+
+    // Touch-friendly tap on row/col header opens mobile action sheet (replaces right-click on touchscreens)
+    sheetTable.addEventListener("click", (e) => {
+      if (!isMobileViewport()) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".hdr-ins-btn")) return;
+      const rowHdr = target?.closest<HTMLElement>("th[data-row-hdr]");
+      if (rowHdr) {
+        const r = Number(rowHdr.dataset.rowHdr);
+        if (Number.isFinite(r)) {
+          e.preventDefault();
+          openRowHdrMenu(r, e.clientX, e.clientY);
+        }
+        return;
+      }
+      const colHdr = target?.closest<HTMLElement>("th[data-col-hdr]");
+      if (colHdr) {
+        const c = Number(colHdr.dataset.colHdr);
+        if (Number.isFinite(c)) {
+          e.preventDefault();
+          openColHdrMenu(c, e.clientX, e.clientY);
+        }
+      }
+    });
+
+    // Pointer-level merge-pick handling so both touch taps & mouse clicks merge cleanly
+    sheetTable.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
+      const active = getActiveItem();
+      if (!active?.result || !active.mergePickMode) return;
+      const td = (e.target as HTMLElement | null)?.closest<HTMLElement>("td[data-r1]");
+      const tr = getTdRect(td ?? null);
+      if (!td || !tr) return;
+      e.preventDefault();
+      suppressCellClickUntil = Date.now() + 300;
+      const anchor = getActiveAnchorRect(active);
+      if (!anchor) {
+        active.mergePickMode = false;
+        mergeHoverRect = null;
+        updateRangeSelectionVisual();
+        return;
+      }
+      const combined = expandRectToFullCells(
+        active.cells,
+        unionRects(anchor, tr),
+        active.result.rows,
+        active.result.cols
+      );
+      if (isMergeableRect(active, combined)) {
+        mergeCellRange(combined);
+      } else {
+        active.mergePickMode = false;
+        mergeHoverRect = null;
+        updateRangeSelectionVisual();
+      }
+    });
+
     sheetTable.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       const td = (e.target as HTMLElement | null)?.closest<HTMLElement>("td[data-r1]");
       const tr = getTdRect(td ?? null);
       const active = getActiveItem();
-      if (!td || !tr || !active?.result) return;
-
-      // 1) Merge-pick mode: clicking any target cell/slot immediately merges from anchor -> target
-      if (active.mergePickMode) {
-        e.preventDefault();
-        suppressCellClickUntil = Date.now() + 250;
-        const anchor = getActiveAnchorRect(active);
-        if (!anchor) {
-          active.mergePickMode = false;
-          mergeHoverRect = null;
-          updateRangeSelectionVisual();
-          return;
-        }
-        const combined = expandRectToFullCells(
-          active.cells,
-          unionRects(anchor, tr),
-          active.result.rows,
-          active.result.cols
-        );
-        if (isMergeableRect(active, combined)) {
-          mergeCellRange(combined);
-        } else {
-          active.mergePickMode = false;
-          mergeHoverRect = null;
-          updateRangeSelectionVisual();
-        }
-        return;
-      }
+      if (!td || !tr || !active?.result || active.mergePickMode) return;
+      if (Date.now() < suppressCellClickUntil) return;
 
       // 2) Shift + Click: Excel-style rectangular range selection (allow normal Shift+click inside same input)
       if (e.shiftKey) {
@@ -4057,8 +4469,10 @@ function bindEvents(): void {
         }
       }
 
-      // 3) Begin potential multi-cell drag (activates only once pointer enters a different td)
-      cellDragState = { origin: tr, activated: false };
+      // 3) Begin potential multi-cell drag (desktop mouse only; avoid interfering with touch scroll)
+      if (!isMobileViewport()) {
+        cellDragState = { origin: tr, activated: false };
+      }
     });
 
     sheetTable.addEventListener("mouseover", (e) => {
@@ -4442,8 +4856,35 @@ window.addEventListener("mousedown", (e) => {
   }
 });
 
-window.addEventListener("resize", closeTableContextMenu);
+window.addEventListener("resize", () => {
+  closeTableContextMenu();
+  const shell = document.getElementById("app-shell");
+  if (shell) {
+    const mobile = isMobileViewport();
+    shell.classList.toggle("has-mobile-drawer", mobile && (state.layout.leftOpen || state.layout.rightOpen));
+    shell.classList.toggle("is-header-collapsed", !mobile && !state.layout.headerOpen);
+  }
+});
 window.addEventListener("blur", closeTableContextMenu);
+
+// Mobile virtual keyboard handler: shrink image cap & hide bottom bar so active cell stays unobstructed
+if (window.visualViewport) {
+  const syncMobileKeyboardState = () => {
+    const shell = document.getElementById("app-shell");
+    if (!shell) return;
+    const vv = window.visualViewport;
+    if (!vv || !isMobileViewport()) {
+      shell.classList.remove("is-kb-open");
+      return;
+    }
+    const kbOpen = vv.height < window.innerHeight * 0.78;
+    shell.classList.toggle("is-kb-open", kbOpen);
+    if (kbOpen && document.activeElement instanceof HTMLElement && document.activeElement.hasAttribute("data-edit-cell")) {
+      document.activeElement.scrollIntoView({ block: "center", inline: "nearest" });
+    }
+  };
+  window.visualViewport.addEventListener("resize", syncMobileKeyboardState);
+}
 
 window.addEventListener("keydown", (e) => {
   if (!state.authenticated) return;
@@ -4452,6 +4893,10 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     closeTableContextMenu();
+    if (isMobileViewport() && (state.layout.leftOpen || state.layout.rightOpen)) {
+      setMobileDrawer(null);
+      return;
+    }
     if (state.showTemplateSaveBox) {
       state.showTemplateSaveBox = false;
       render();

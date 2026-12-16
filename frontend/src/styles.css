@@ -96,6 +96,25 @@ body.is-resizing-v * {
   min-width: 0;
 }
 
+.brand-text {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* Desktop defaults: mobile-only elements take 0px */
+.mobile-only-btn,
+.mobile-only-section,
+.mobile-only-tool,
+.mobile-camera-btn,
+.mobile-drawer-head,
+.mobile-drawer-backdrop,
+.mobile-cell-bar,
+.mobile-bottom-bar {
+  display: none;
+}
+
 .brand-mark {
   width: 22px;
   height: 22px;
@@ -1907,30 +1926,782 @@ body.is-resizing-v * {
   border-color: #7c3aed;
 }
 
-@media (max-width: 768px) {
-  .brand-title {
-    font-size: 0.76rem;
+/* ============================================================================
+   MOBILE & TABLET TOUCH-FIRST RESPONSIVE UX (<= 900px)
+   Desktop (> 900px) layout remains 100% unchanged above.
+   ============================================================================ */
+.table-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 940;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+}
+
+.table-ctx-title {
+  padding: 6px 12px 8px;
+  margin-bottom: 4px;
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: #475569;
+  text-align: center;
+  border-bottom: 1px solid var(--border);
+}
+
+.table-ctx-item.is-cancel {
+  text-align: center;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+@media (max-width: 900px) {
+  /* 1) Clean Single-Row Mobile Header (44px + safe-area, zero overflow) */
+  .header {
+    height: auto;
+    min-height: 44px;
+    padding-top: env(safe-area-inset-top);
+    overflow: visible;
   }
 
-  .seg-btn {
-    padding: 2px 6px;
+  .header-inner {
+    height: 44px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .header-pull-tab,
+  .header-seg-desktop,
+  .desktop-only-btn,
+  .edge-tab {
+    display: none !important;
+  }
+
+  .mobile-only-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    font-size: 1.02rem;
+    padding: 0;
+    color: var(--text);
+    background: var(--surface-subtle);
+    border-color: var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .brand {
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .brand-text {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    min-width: 0;
+  }
+
+  .brand-title {
+    font-size: 0.84rem;
+    line-height: 1.15;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .brand-credit {
+    font-size: 0.63rem;
+    line-height: 1.1;
+    padding-left: 0;
+    border-left: none;
+  }
+
+  .header-right {
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .header-right .btn-icon-xs {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    font-size: 0.9rem;
+    border-radius: 8px;
+  }
+
+  .status-dot-pill {
+    padding: 4px 7px;
     font-size: 0.68rem;
   }
 
+  /* 2) Slide-Over Overlay Drawers (never crush center image/table!) */
+  .mobile-drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 110;
+    background: rgba(15, 23, 42, 0.45);
+    backdrop-filter: blur(2px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+
+  .app-shell.has-mobile-drawer .mobile-drawer-backdrop {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    height: 100dvh;
+    width: min(86vw, 316px) !important;
+    max-width: 316px;
+    z-index: 120;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 18px 42px rgba(15, 23, 42, 0.28);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .sidebar-left {
-    width: 196px;
+    left: 0;
+    border-right: 1px solid var(--border);
+    transform: translateX(0);
   }
 
   .sidebar-right {
-    width: 210px;
+    right: 0;
+    border-left: 1px solid var(--border);
+    transform: translateX(0);
   }
 
-  .sidebar-left .sb-inner {
-    min-width: 196px;
+  .app-shell.is-left-collapsed .sidebar-left {
+    transform: translateX(-106%);
+    pointer-events: none;
   }
 
+  .app-shell.is-right-collapsed .sidebar-right {
+    transform: translateX(106%);
+    pointer-events: none;
+  }
+
+  .mobile-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex: 0 0 auto;
+    padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
+    border-bottom: 1px solid var(--border);
+    background: #ffffff;
+  }
+
+  .mobile-drawer-title {
+    font-size: 0.88rem;
+    font-weight: 800;
+    color: var(--text);
+    letter-spacing: -0.02em;
+  }
+
+  .mobile-drawer-close {
+    width: 34px;
+    height: 34px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    color: var(--text);
+    font-size: 0.9rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+
+  .sidebar-left .sb-inner,
   .sidebar-right .sb-inner {
-    min-width: 210px;
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 10px 10px calc(22px + env(safe-area-inset-bottom));
+    gap: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .mobile-only-section {
+    display: flex;
+  }
+
+  .mobile-seg {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 3px;
+  }
+
+  .mobile-seg .seg-btn {
+    min-height: 32px;
+    padding: 4px 4px;
+    font-size: 0.74rem;
+    text-align: center;
+  }
+
+  .mobile-camera-btn {
+    display: inline-flex;
+  }
+
+  .sb-section {
+    padding: 10px;
+    border-radius: 10px;
+    gap: 8px;
+  }
+
+  .sb-sec-title {
+    font-size: 0.78rem;
+  }
+
+  .sidebar .btn-xs,
+  .sidebar .btn-sm {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 0.8rem;
+    border-radius: 8px;
+  }
+
+  .sb-queue-list {
+    max-height: 210px;
+    gap: 6px;
+  }
+
+  .sb-queue-item {
+    min-height: 40px;
+    padding: 6px 8px;
+    border-radius: 8px;
+  }
+
+  .queue-thumb {
+    width: 30px;
+    height: 22px;
+  }
+
+  .queue-name {
+    font-size: 0.78rem;
+  }
+
+  .queue-remove {
+    width: 28px;
+    height: 28px;
+    font-size: 0.82rem;
+    display: grid;
+    place-items: center;
+  }
+
+  .export-opt-toggle,
+  .al-exclude-toggle {
+    min-height: 38px;
+    padding: 7px 9px;
+    font-size: 0.78rem;
+  }
+
+  .export-opt-toggle input[type="checkbox"],
+  .al-exclude-toggle input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+  }
+
+  /* Prevent iOS Safari auto-zoom on form controls inside drawers */
+  .setting-field input[type="url"],
+  .sheet-title-input,
+  .meta-line-input,
+  .tpl-select {
+    font-size: 16px;
+    min-height: 38px;
+    padding: 6px 8px;
+    border-radius: 7px;
+  }
+
+  /* 3) Empty Dropzone Touch Actions */
+  .center-empty {
+    padding: 14px;
+  }
+
+  .dropzone {
+    padding: 24px 16px;
+  }
+
+  .drop-title {
+    font-size: 0.98rem;
+  }
+
+  .drop-hint {
+    font-size: 0.8rem;
+    line-height: 1.45;
+  }
+
+  .drop-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .drop-actions .btn {
+    min-height: 44px;
+    font-size: 0.88rem;
+    border-radius: 10px;
+    width: 100%;
+  }
+
+  /* 4) Top Image Pane & Touch-Friendly Draggable Splitter */
+  .top-image-pane {
+    min-height: 68px;
+  }
+
+  .app-shell.is-kb-open .top-image-pane {
+    max-height: 22dvh !important;
+  }
+
+  .image-scroller {
+    padding: 4px 6px;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  .img-floating-tools {
+    top: 6px;
+    right: 6px;
+    padding: 3px 5px;
+    gap: 3px;
+    opacity: 0.94;
+    border-radius: 8px;
+  }
+
+  .micro-tool-btn {
+    min-height: 28px;
+    min-width: 28px;
+    padding: 3px 7px;
+    font-size: 0.74rem;
+  }
+
+  .mobile-only-tool {
+    display: inline-flex;
+    align-items: center;
+    border-left: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 0 4px 4px 0;
+    margin-left: 2px;
+    padding-left: 8px;
+  }
+
+  .split-handle {
+    flex: 0 0 16px;
+    height: 16px;
+    position: relative;
+  }
+
+  .split-handle::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -6px;
+    bottom: -6px;
+  }
+
+  .split-grip {
+    width: 56px;
+    height: 4px;
+  }
+
+  /* 5) Mobile Inline Selected-Cell Mini Preview Bar */
+  .mobile-cell-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex: 0 0 auto;
+    min-height: 40px;
+    padding: 4px 8px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .mob-cell-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .mob-cell-crop-btn {
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    background: #ffffff;
+    padding: 1px 3px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .mob-cell-crop-img {
+    max-height: 26px;
+    max-width: 72px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .mob-cell-status {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #334155;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .mob-cell-empty {
+    font-size: 0.74rem;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mob-cell-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .mob-act-pill {
+    min-height: 30px;
+    padding: 3px 8px;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
+  .mob-ok-tag {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--ok-text);
+    background: var(--ok-bg);
+    border: 1px solid #a7f3d0;
+    border-radius: 6px;
+    padding: 4px 7px;
+    white-space: nowrap;
+  }
+
+  /* 6) Touch-Friendly Scrollable Table Edit Toolbar */
+  .table-edit-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    min-height: 38px;
+    padding: 4px 8px;
+    overflow: hidden;
+  }
+
+  .table-edit-tools {
+    display: flex;
+    width: 100%;
+    gap: 5px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .table-edit-tools::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tbl-tool-btn {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 0.76rem;
+    border-radius: 6px;
+  }
+
+  .tbl-tool-icon {
+    min-width: 32px;
+    padding: 0 7px;
+    font-size: 0.92rem;
+  }
+
+  .tbl-tool-sep {
+    height: 18px;
+  }
+
+  .table-edit-tip {
+    display: none;
+  }
+
+  .table-edit-tip.is-highlight {
+    display: block;
+    font-size: 0.72rem;
+    padding: 2px 0;
+    white-space: normal;
+  }
+
+  /* 7) Touch-Friendly Spreadsheet Table (36px rows, 16px input -> 0% iOS zoom!) */
+  .table-wrap {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  .sheet-table thead th {
+    height: 28px;
+    font-size: 11px;
+    line-height: 26px;
+    padding: 0 6px;
+    cursor: pointer;
+  }
+
+  .sheet-table .row-hdr {
+    width: 32px;
+    min-width: 32px;
+    max-width: 32px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .hdr-ins-btn {
+    display: none !important;
+  }
+
+  .cell-td,
+  .cell-empty {
+    height: 36px;
+    min-width: 68px;
+  }
+
+  .cell-input {
+    height: 35px;
+    font-size: 16px;
+    line-height: 35px;
+    padding: 0 6px;
+  }
+
+  .cell-input.is-text-align,
+  .cell-input.is-left-align {
+    font-size: 16px;
+    letter-spacing: -0.02em;
+  }
+
+  .cell-textarea {
+    font-size: 16px;
+    line-height: 1.25;
+    min-height: 34px;
+    max-height: 54px;
+    padding: 4px 6px;
+  }
+
+  .slot-add-btn {
+    height: 35px;
+    font-size: 16px;
+    opacity: 0.78;
+  }
+
+  .cell-td.is-warn .cell-input {
+    padding-left: 18px;
+  }
+
+  .cell-flag {
+    font-size: 9px;
+  }
+
+  /* 8) Mobile Bottom Action Sheet for Row / Col / Cell Menus */
+  .table-ctx-menu.is-mobile-sheet {
+    left: 10px !important;
+    right: 10px !important;
+    top: auto !important;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    min-width: 0;
+    width: auto;
+    max-height: 75dvh;
+    overflow-y: auto;
+    border-radius: 14px;
+    padding: 8px;
+    gap: 2px;
+  }
+
+  .table-ctx-menu.is-mobile-sheet .table-ctx-item {
+    min-height: 44px;
+    font-size: 0.9rem;
+    padding: 10px 14px;
+    border-radius: 9px;
+  }
+
+  /* 9) Mobile Bottom Thumb-Zone Quick Action Bar */
+  .mobile-bottom-bar {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: stretch;
+    justify-content: space-around;
+    gap: 4px;
+    padding: 5px 6px calc(5px + env(safe-area-inset-bottom));
+    background: rgba(255, 255, 255, 0.98);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06);
+    z-index: 40;
+  }
+
+  .app-shell.is-kb-open .mobile-bottom-bar {
+    display: none;
+  }
+
+  .mob-nav-btn {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 46px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: transparent;
+    color: #334155;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .mob-nav-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .mob-nav-ico {
+    font-size: 0.98rem;
+    line-height: 1;
+  }
+
+  .mob-nav-lbl {
+    font-size: 0.65rem;
+    font-weight: 700;
+    line-height: 1.1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .mob-nav-btn.is-active {
+    background: #eff6ff;
+    border-color: #93c5fd;
+    color: var(--primary);
+  }
+
+  .mob-nav-btn.is-warn:not(:disabled) {
+    background: #fffbeb;
+    border-color: #fcd34d;
+    color: var(--warn-text);
+  }
+
+  .mob-nav-btn.is-ready:not(:disabled) {
+    background: var(--success);
+    border-color: var(--success);
+    color: #ffffff;
+  }
+
+  .mob-nav-btn.is-success:not(:disabled) {
+    background: #ecfdf5;
+    border-color: #6ee7b7;
+    color: #047857;
+  }
+
+  .mob-nav-btn.is-primary:not(:disabled) {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+  }
+
+  .mob-nav-badge {
+    position: absolute;
+    top: 2px;
+    right: 4px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: #ffffff;
+    font-size: 0.62rem;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }
+
+  .mob-nav-badge.is-warn-badge {
+    background: #d97706;
+  }
+
+  /* 10) Floating Toast, Login Gate & Tutorial Mobile Fit */
+  .toast-floating {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 20px);
+    font-size: 0.78rem;
+    padding: 8px 12px;
+    text-align: left;
+  }
+
+  .app-shell.is-kb-open .toast-floating {
+    bottom: 10px;
+  }
+
+  .auth-card {
+    padding: 22px 18px 18px;
+  }
+
+  .auth-input {
+    font-size: 16px;
+  }
+
+  .tut-stage {
+    width: min(370px, calc(100vw - 20px));
+    max-height: calc(100dvh - 20px);
+  }
+
+  .tut-mascot-wrap {
+    width: 78px;
+    height: 76px;
+    margin-bottom: 10px;
+  }
+
+  .tut-mascot-wrap .apple-mascot {
+    transform: scale(0.84);
+  }
+
+  .tut-bubble {
+    padding: 18px 16px 14px;
+    border-radius: 18px;
+  }
+
+  .tut-title {
+    font-size: 0.98rem;
+  }
+
+  .tut-body {
+    font-size: 0.83rem;
+    margin-bottom: 12px;
+  }
+
+  .tut-btn-prev {
+    flex: 0 0 68px;
   }
 }
 

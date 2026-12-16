@@ -28,7 +28,7 @@ const TUTORIAL_STEPS: TutorialStep[] = [
     id: "mode",
     title: "2. 인식 모드 고르기",
     body: "실험지 표 전체는 기본 <strong>표 (글자·숫자)</strong> 그대로 쓰시면 돼요. 숫자만 적힌 사진은 <strong>숫자만</strong> 모드로 바꿀 수 있어요!",
-    selectors: [".segmented"],
+    selectors: [".header-seg-desktop", ".mobile-seg", ".segmented", "#app-header"],
     ensureLayout: "header",
   },
   {
