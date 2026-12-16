@@ -103,18 +103,6 @@ body.is-resizing-v * {
   min-width: 0;
 }
 
-/* Desktop defaults: mobile-only elements take 0px */
-.mobile-only-btn,
-.mobile-only-section,
-.mobile-only-tool,
-.mobile-camera-btn,
-.mobile-drawer-head,
-.mobile-drawer-backdrop,
-.mobile-cell-bar,
-.mobile-bottom-bar {
-  display: none;
-}
-
 .brand-mark {
   width: 22px;
   height: 22px;
@@ -1930,6 +1918,22 @@ body.is-resizing-v * {
    MOBILE & TABLET TOUCH-FIRST RESPONSIVE UX (<= 900px)
    Desktop (> 900px) layout remains 100% unchanged above.
    ============================================================================ */
+/* Placed after .btn / .sb-section / .micro-tool-btn so desktop hides all mobile-only UI cleanly */
+.btn.mobile-only-btn,
+.btn.mobile-camera-btn,
+.sb-section.mobile-only-section,
+.micro-tool-btn.mobile-only-tool,
+.mobile-only-btn,
+.mobile-camera-btn,
+.mobile-only-section,
+.mobile-only-tool,
+.mobile-drawer-head,
+.mobile-drawer-backdrop,
+.mobile-cell-bar,
+.mobile-bottom-bar {
+  display: none;
+}
+
 .table-ctx-backdrop {
   position: fixed;
   inset: 0;
@@ -1976,7 +1980,7 @@ body.is-resizing-v * {
     display: none !important;
   }
 
-  .mobile-only-btn {
+  .btn.mobile-only-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2134,7 +2138,7 @@ body.is-resizing-v * {
     -webkit-overflow-scrolling: touch;
   }
 
-  .mobile-only-section {
+  .sb-section.mobile-only-section {
     display: flex;
   }
 
@@ -2152,7 +2156,7 @@ body.is-resizing-v * {
     text-align: center;
   }
 
-  .mobile-camera-btn {
+  .btn.mobile-camera-btn {
     display: inline-flex;
   }
 
@@ -2273,28 +2277,28 @@ body.is-resizing-v * {
   }
 
   .img-floating-tools {
-    top: 6px;
+    top: 4px;
     right: 6px;
-    padding: 3px 5px;
-    gap: 3px;
-    opacity: 0.94;
-    border-radius: 8px;
+    padding: 2px 4px;
+    gap: 2px;
+    opacity: 0.86;
+    border-radius: 7px;
   }
 
   .micro-tool-btn {
-    min-height: 28px;
-    min-width: 28px;
-    padding: 3px 7px;
-    font-size: 0.74rem;
+    min-height: 26px;
+    min-width: 26px;
+    padding: 2px 6px;
+    font-size: 0.72rem;
   }
 
-  .mobile-only-tool {
+  .micro-tool-btn.mobile-only-tool {
     display: inline-flex;
     align-items: center;
     border-left: 1px solid rgba(255, 255, 255, 0.24);
     border-radius: 0 4px 4px 0;
     margin-left: 2px;
-    padding-left: 8px;
+    padding-left: 7px;
   }
 
   .split-handle {

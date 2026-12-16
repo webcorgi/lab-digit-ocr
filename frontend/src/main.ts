@@ -3515,6 +3515,9 @@ function renderCenterStage(active: BatchItem | null): string {
           ? "cell-input is-left-align"
           : "cell-input is-text-align";
 
+      const useDecimalKeypad =
+        isNum ||
+        (r >= 1 && !isMeta && (isEmpty || /^-?\d+(?:\.\d*)?$/.test(cell.text.trim())));
       const editorHtml = useTextarea
         ? `<textarea class="cell-textarea" rows="${Math.min(2, Math.max(1, cell.text.split("\n").length))}"
             data-edit-cell="${esc(cell.cell_id)}" data-row="${r}" data-col="${c}"
@@ -3522,7 +3525,7 @@ function renderCenterStage(active: BatchItem | null): string {
             aria-label="${r + 1}행 ${c + 1}열">${esc(cell.text)}</textarea>`
         : `<input type="text" class="${inputCls}" data-edit-cell="${esc(cell.cell_id)}"
             data-row="${r}" data-col="${c}" value="${esc(cell.text)}"
-            inputmode="${isNum ? "decimal" : "text"}" enterkeyhint="next" autocomplete="off"
+            inputmode="${useDecimalKeypad ? "decimal" : "text"}" enterkeyhint="next" autocomplete="off"
             aria-label="${r + 1}행 ${c + 1}열" />`;
 
       const tip = `${r + 1}행 ${c + 1}열 · ${(cell.confidence * 100).toFixed(0)}%${
