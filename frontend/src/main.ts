@@ -2016,7 +2016,8 @@ function fillDownSelection(): void {
   sortActiveCells(active);
   state.toast = { type: "ok", text: `아래로 채우기 완료 (${filled}칸 · AI 학습 자동 제외)` };
   scheduleAutoSync();
-  renderPreservingScroll(active.selectedCellId ?? undefined);
+  const keepRange = Boolean(active.selectedRange && isMergeableRect(active, active.selectedRange));
+  renderPreservingScroll(keepRange ? undefined : (active.selectedCellId ?? undefined));
 }
 
 function parseClipboardGrid(raw: string): string[][] {
