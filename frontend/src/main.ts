@@ -1257,7 +1257,7 @@ function updateRangeSelectionVisual(): void {
       tipEl.textContent = `${rSpan}×${cSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`;
       tipEl.classList.add("is-highlight");
     } else {
-      tipEl.textContent = "드래그·Shift+클릭 후 칸 합치기 · 빈 칸(+) 클릭 시 칸 생성 (AI 학습 제외)";
+      tipEl.textContent = "드래그·Shift+클릭 합치기 · 행/열 번호 hover(+)·우클릭 사이 삽입";
       tipEl.classList.remove("is-highlight");
     }
   }
@@ -1427,59 +1427,193 @@ function splitMergedCell(cellId: string): void {
   renderPreservingScroll(cell.cell_id);
 }
 
-function addTableRow(): void {
+function insertRowAt(rawRow: number): void {
   const active = getActiveItem();
   if (!active?.result) return;
   if (active.result.rows >= 500) {
     setToast("err", "최대 500행까지 추가할 수 있습니다.");
     return;
   }
-  const newRow = active.result.rows;
+  const prevRows = active.result.rows;
+  const targetRow = Math.max(0, Math.min(prevRows, Math.floor(rawRow)));
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const preferredCol = Math.min(anchor?.c1 ?? 0, Math.max(0, active.result.cols - 1));
+
   active.result.rows += 1;
-  const selCol = active.cells.find((x) => x.cell_id === active.selectedCellId)?.col ?? 0;
-  let focusId: string | null = null;
-  for (let c = 0; c < active.result.cols; c++) {
-    const cell = makeManualCell(newRow, c, "number");
-    active.cells.push(cell);
-    if (c === Math.min(selCol, Math.max(0, active.result.cols - 1))) {
-      focusId = cell.cell_id;
+  const coveredCols = new Set<number>();
+  for (const cell of active.cells) {
+    const rSpan = Math.max(1, cell.row_span ?? 1);
+    const cSpan = Math.max(1, cell.col_span ?? 1);
+    const r1 = cell.row;
+    const r2 = r1 + rSpan - 1;
+    if (r1 >= targetRow) {
+      cell.row += 1;
+    } else if (r1 < targetRow && r2 >= targetRow) {
+      cell.row_span = rSpan + 1;
+      for (let cc = cell.col; cc < cell.col + cSpan; cc++) {
+        coveredCols.add(cc);
+      }
     }
   }
+
+  const aboveHeader = targetRow > 0 && active.cells.some((c) => c.row === targetRow - 1 && c.cell_type === "header");
+  const belowHeader = active.cells.some((c) => c.row === targetRow + 1 && c.cell_type === "header");
+  const newRowType: CellType = (targetRow === 0 && belowHeader) || (aboveHeader && belowHeader) ? "header" : "number";
+
+  let focusId: string | null = null;
+  let firstCreatedId: string | null = null;
+  for (let c = 0; c < active.result.cols; c++) {
+    if (coveredCols.has(c)) continue;
+    const cell = makeManualCell(targetRow, c, newRowType);
+    active.cells.push(cell);
+    if (!firstCreatedId) firstCreatedId = cell.cell_id;
+    if (c === preferredCol) focusId = cell.cell_id;
+  }
+  const targetFocus = focusId ?? firstCreatedId;
+
   sortActiveCells(active);
-  if (focusId) active.selectedCellId = focusId;
+  if (targetFocus) active.selectedCellId = targetFocus;
   active.selectedRange = null;
   active.mergePickMode = false;
   mergeHoverRect = null;
-  state.toast = { type: "ok", text: `${newRow + 1}행을 추가했습니다.` };
-  renderPreservingScroll(focusId ?? undefined, "bottom");
+  state.toast = {
+    type: "ok",
+    text:
+      targetRow === prevRows
+        ? `${targetRow + 1}행을 맨 아래에 추가했습니다.`
+        : `${targetRow + 1}행 위치에 새 행을 삽입했습니다.`,
+  };
+  renderPreservingScroll(targetFocus ?? undefined, targetRow === prevRows ? "bottom" : undefined);
 }
 
-function addTableColumn(): void {
+function insertColAt(rawCol: number): void {
   const active = getActiveItem();
   if (!active?.result) return;
   if (active.result.cols >= 100) {
     setToast("err", "최대 100열까지 추가할 수 있습니다.");
     return;
   }
-  const newCol = active.result.cols;
+  const prevCols = active.result.cols;
+  const targetCol = Math.max(0, Math.min(prevCols, Math.floor(rawCol)));
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const preferredRow = Math.min(anchor?.r1 ?? 0, Math.max(0, active.result.rows - 1));
+
   active.result.cols += 1;
-  const selRow = active.cells.find((x) => x.cell_id === active.selectedCellId)?.row ?? 0;
-  let focusId: string | null = null;
-  for (let r = 0; r < active.result.rows; r++) {
-    const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
-    const cell = makeManualCell(r, newCol, sameRowHeader ? "header" : "number");
-    active.cells.push(cell);
-    if (r === Math.min(selRow, Math.max(0, active.result.rows - 1))) {
-      focusId = cell.cell_id;
+  const coveredRows = new Set<number>();
+  for (const cell of active.cells) {
+    const rSpan = Math.max(1, cell.row_span ?? 1);
+    const cSpan = Math.max(1, cell.col_span ?? 1);
+    const c1 = cell.col;
+    const c2 = c1 + cSpan - 1;
+    if (c1 >= targetCol) {
+      cell.col += 1;
+    } else if (c1 < targetCol && c2 >= targetCol) {
+      cell.col_span = cSpan + 1;
+      for (let rr = cell.row; rr < cell.row + rSpan; rr++) {
+        coveredRows.add(rr);
+      }
     }
   }
+
+  let focusId: string | null = null;
+  let firstCreatedId: string | null = null;
+  for (let r = 0; r < active.result.rows; r++) {
+    if (coveredRows.has(r)) continue;
+    const sameRowHeader = active.cells.some((cell) => cell.row === r && cell.cell_type === "header");
+    const cell = makeManualCell(r, targetCol, sameRowHeader ? "header" : "number");
+    active.cells.push(cell);
+    if (!firstCreatedId) firstCreatedId = cell.cell_id;
+    if (r === preferredRow) focusId = cell.cell_id;
+  }
+  const targetFocus = focusId ?? firstCreatedId;
+
   sortActiveCells(active);
-  if (focusId) active.selectedCellId = focusId;
+  if (targetFocus) active.selectedCellId = targetFocus;
   active.selectedRange = null;
   active.mergePickMode = false;
   mergeHoverRect = null;
-  state.toast = { type: "ok", text: `${newCol + 1}열을 추가했습니다.` };
-  renderPreservingScroll(focusId ?? undefined, "right");
+  state.toast = {
+    type: "ok",
+    text:
+      targetCol === prevCols
+        ? `${targetCol + 1}열을 맨 오른쪽에 추가했습니다.`
+        : `${targetCol + 1}열 위치에 새 열을 삽입했습니다.`,
+  };
+  renderPreservingScroll(targetFocus ?? undefined, targetCol === prevCols ? "right" : undefined);
+}
+
+function insertRowRelative(pos: "above" | "below"): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const targetRow = anchor
+    ? pos === "above"
+      ? anchor.r1
+      : anchor.r2 + 1
+    : pos === "above"
+      ? 0
+      : active.result.rows;
+  insertRowAt(targetRow);
+}
+
+function insertColRelative(pos: "left" | "right"): void {
+  const active = getActiveItem();
+  if (!active?.result) return;
+  const anchor = active.selectedRange ?? getActiveAnchorRect(active);
+  const targetCol = anchor
+    ? pos === "left"
+      ? anchor.c1
+      : anchor.c2 + 1
+    : pos === "left"
+      ? 0
+      : active.result.cols;
+  insertColAt(targetCol);
+}
+
+function closeTableContextMenu(): void {
+  document.getElementById("table-ctx-menu")?.remove();
+}
+
+function openTableContextMenu(
+  clientX: number,
+  clientY: number,
+  items: Array<{ label: string; disabled?: boolean; action?: () => void; divider?: boolean }>
+): void {
+  closeTableContextMenu();
+  const menu = document.createElement("div");
+  menu.id = "table-ctx-menu";
+  menu.className = "table-ctx-menu";
+  menu.setAttribute("role", "menu");
+
+  for (const item of items) {
+    if (item.divider) {
+      const sep = document.createElement("div");
+      sep.className = "table-ctx-sep";
+      menu.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "table-ctx-item";
+    btn.setAttribute("role", "menuitem");
+    btn.textContent = item.label;
+    if (item.disabled) {
+      btn.disabled = true;
+    } else if (item.action) {
+      btn.addEventListener("click", () => {
+        closeTableContextMenu();
+        item.action?.();
+      });
+    }
+    menu.appendChild(btn);
+  }
+
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
+  const top = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
 }
 
 function deleteManualCell(cellId: string): void {
@@ -2331,9 +2465,18 @@ function renderCenterStage(active: BatchItem | null): string {
     })
     .join("");
 
-  // Ultra-compact spreadsheet table with true rowspan/colspan merges
+  // Ultra-compact spreadsheet table with true rowspan/colspan merges + Excel-style between-row/col insertion
   const covered = new Set<string>();
-  const hdrs = Array.from({ length: res.cols }, (_, c) => `<th>${c + 1}</th>`).join("");
+  const hdrs = Array.from({ length: res.cols }, (_, c) => {
+    const isLast = c === res.cols - 1;
+    const startBtn =
+      c === 0
+        ? `<button type="button" class="hdr-ins-btn hdr-ins-col-start" data-insert-col="0" title="1열 왼쪽에 새 열 삽입" aria-label="1열 왼쪽에 열 삽입">+</button>`
+        : "";
+    const endTitle = isLast ? "맨 오른쪽에 새 열 추가" : `${c + 1}열과 ${c + 2}열 사이에 새 열 삽입`;
+    const endBtn = `<button type="button" class="hdr-ins-btn hdr-ins-col-end" data-insert-col="${c + 1}" title="${endTitle}" aria-label="${endTitle}">+</button>`;
+    return `<th class="col-hdr ${isLast ? "is-last-col" : ""}" data-col-hdr="${c}" title="${c + 1}열 · 경계(+) 클릭 또는 우클릭으로 열 삽입">${startBtn}<span class="hdr-num">${c + 1}</span>${endBtn}</th>`;
+  }).join("");
   const rowsHtml = Array.from({ length: res.rows }, (_, r) => {
     const tds: string[] = [];
     for (let c = 0; c < res.cols; c++) {
@@ -2437,7 +2580,14 @@ function renderCenterStage(active: BatchItem | null): string {
       }`;
       tds.push(`<td class="${cls}"${spanAttr} data-cell-td="${esc(cell.cell_id)}" data-r1="${r}" data-c1="${c}" data-r2="${r + rSpan - 1}" data-c2="${c + cSpan - 1}" title="${esc(tip)}">${editorHtml}${flagHtml}</td>`);
     }
-    return `<tr><th class="row-hdr">${r + 1}</th>${tds.join("")}</tr>`;
+    const isLastRow = r === res.rows - 1;
+    const rowStartBtn =
+      r === 0
+        ? `<button type="button" class="hdr-ins-btn hdr-ins-row-start" data-insert-row="0" title="1행 위에 새 행 삽입" aria-label="1행 위에 행 삽입">+</button>`
+        : "";
+    const rowEndTitle = isLastRow ? "맨 아래에 새 행 추가" : `${r + 1}행과 ${r + 2}행 사이에 새 행 삽입`;
+    const rowEndBtn = `<button type="button" class="hdr-ins-btn hdr-ins-row-end" data-insert-row="${r + 1}" title="${rowEndTitle}" aria-label="${rowEndTitle}">+</button>`;
+    return `<tr><th class="row-hdr ${isLastRow ? "is-last-row" : ""}" data-row-hdr="${r}" title="${r + 1}행 · 경계(+) 클릭 또는 우클릭으로 행 삽입">${rowStartBtn}<span class="hdr-num">${r + 1}</span>${rowEndBtn}</th>${tds.join("")}</tr>`;
   }).join("");
 
   const stageImgSrc = res.upright_image_base64 || active.previewUrl;
@@ -2465,7 +2615,7 @@ function renderCenterStage(active: BatchItem | null): string {
     ? "합칠 마지막 칸을 클릭하세요 · 드래그·Shift+클릭도 가능 (Esc 취소)"
     : mergeableRange
       ? `${mergeRangeRSpan}×${mergeRangeCSpan} 영역 선택됨 · '⊟ 칸 합치기'를 눌러 하나로 합치세요`
-      : "드래그·Shift+클릭 후 칸 합치기 · 빈 칸(+) 클릭 시 칸 생성 (AI 학습 제외)";
+      : "드래그·Shift+클릭 합치기 · 행/열 번호 hover(+)·우클릭 사이 삽입";
 
   return `
     <div class="split-workspace" id="split-workspace">
@@ -2505,8 +2655,11 @@ function renderCenterStage(active: BatchItem | null): string {
             }
             <button type="button" class="tbl-tool-btn ${mergeBtnCls}" id="btn-merge-cell" ${active.mergePickMode || mergeableRange || canStartMerge ? "" : "disabled"} title="여러 칸을 드래그하거나 Shift+클릭해 합치기 (1칸 선택 후 누르면 합칠 끝 칸 선택)">${mergeBtnLabel}</button>
             <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 칸 나누기 (${selRSpan}×${selCSpan})` : "⊞ 칸 나누기"}</button>
-            <button type="button" class="tbl-tool-btn" id="btn-add-row" title="표 맨 아래에 새 행 추가">+ 행 추가</button>
-            <button type="button" class="tbl-tool-btn" id="btn-add-col" title="표 오른쪽에 새 열 추가">+ 열 추가</button>
+            <span class="tbl-tool-sep" aria-hidden="true"></span>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-row-above" title="선택 칸 바로 위에 새 행 삽입">↑ 위 행</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-row-below" title="선택 칸 바로 아래에 새 행 삽입">↓ 아래 행</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-left" title="선택 칸 바로 왼쪽에 새 열 삽입">← 왼쪽 열</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-right" title="선택 칸 바로 오른쪽에 새 열 삽입">→ 오른쪽 열</button>
           </div>
           <span class="table-edit-tip ${active.mergePickMode || mergeableRange ? "is-highlight" : ""}" id="table-edit-tip">${editTipText}</span>
         </div>
@@ -2606,6 +2759,7 @@ function openTutorial(startIndex = 0): void {
 }
 
 function render(): void {
+  closeTableContextMenu();
   const root = document.getElementById("root");
   if (!root) return;
 
@@ -2962,8 +3116,28 @@ function bindEvents(): void {
     const active = getActiveItem();
     if (active?.selectedCellId) splitMergedCell(active.selectedCellId);
   });
-  document.getElementById("btn-add-row")?.addEventListener("click", addTableRow);
-  document.getElementById("btn-add-col")?.addEventListener("click", addTableColumn);
+  document.getElementById("btn-ins-row-above")?.addEventListener("click", () => insertRowRelative("above"));
+  document.getElementById("btn-ins-row-below")?.addEventListener("click", () => insertRowRelative("below"));
+  document.getElementById("btn-ins-col-left")?.addEventListener("click", () => insertColRelative("left"));
+  document.getElementById("btn-ins-col-right")?.addEventListener("click", () => insertColRelative("right"));
+
+  document.querySelectorAll<HTMLButtonElement>("[data-insert-row]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.insertRow);
+      if (Number.isFinite(idx)) insertRowAt(idx);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-insert-col]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.insertCol);
+      if (Number.isFinite(idx)) insertColAt(idx);
+    });
+  });
+
+  document.getElementById("table-wrap")?.addEventListener("scroll", closeTableContextMenu, { passive: true });
 
   const sheetTable = document.querySelector<HTMLElement>(".sheet-table");
   if (sheetTable) {
@@ -3082,6 +3256,92 @@ function bindEvents(): void {
         mergeHoverRect = getActiveAnchorRect(active);
         updateRangeSelectionVisual();
       }
+    });
+
+    sheetTable.addEventListener("contextmenu", (e) => {
+      const active = getActiveItem();
+      if (!active?.result) return;
+      const target = e.target as HTMLElement | null;
+      const rowHdr = target?.closest<HTMLElement>("th[data-row-hdr]");
+      if (rowHdr) {
+        const r = Number(rowHdr.dataset.rowHdr);
+        if (!Number.isFinite(r)) return;
+        e.preventDefault();
+        openTableContextMenu(e.clientX, e.clientY, [
+          { label: `↑ ${r + 1}행 위에 행 삽입`, action: () => insertRowAt(r) },
+          { label: `↓ ${r + 1}행 아래에 행 삽입`, action: () => insertRowAt(r + 1) },
+        ]);
+        return;
+      }
+
+      const colHdr = target?.closest<HTMLElement>("th[data-col-hdr]");
+      if (colHdr) {
+        const c = Number(colHdr.dataset.colHdr);
+        if (!Number.isFinite(c)) return;
+        e.preventDefault();
+        openTableContextMenu(e.clientX, e.clientY, [
+          { label: `← ${c + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(c) },
+          { label: `→ ${c + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(c + 1) },
+        ]);
+        return;
+      }
+
+      const td = target?.closest<HTMLElement>("td[data-r1]");
+      const tr = getTdRect(td ?? null);
+      if (!td || !tr) return;
+      e.preventDefault();
+
+      const curRange = active.selectedRange;
+      const insideCurRange = Boolean(
+        curRange &&
+          tr.r1 >= curRange.r1 &&
+          tr.r2 <= curRange.r2 &&
+          tr.c1 >= curRange.c1 &&
+          tr.c2 <= curRange.c2
+      );
+      const cellId = td.dataset.cellTd;
+      if (!insideCurRange && cellId) {
+        selectCell(cellId, false, false);
+      }
+
+      const effectiveRect = insideCurRange && curRange ? curRange : tr;
+      const rangeMergeable = Boolean(active.selectedRange && isMergeableRect(active, active.selectedRange));
+      const clickedCell = cellId ? active.cells.find((x) => x.cell_id === cellId) ?? null : null;
+      const rSpan = Math.max(1, clickedCell?.row_span ?? 1);
+      const cSpan = Math.max(1, clickedCell?.col_span ?? 1);
+      const canSplit = Boolean(clickedCell && (rSpan > 1 || cSpan > 1));
+
+      openTableContextMenu(e.clientX, e.clientY, [
+        { label: `↑ ${effectiveRect.r1 + 1}행 위에 행 삽입`, action: () => insertRowAt(effectiveRect.r1) },
+        { label: `↓ ${effectiveRect.r2 + 1}행 아래에 행 삽입`, action: () => insertRowAt(effectiveRect.r2 + 1) },
+        { label: `← ${effectiveRect.c1 + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c1) },
+        { label: `→ ${effectiveRect.c2 + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c2 + 1) },
+        { label: "", divider: true },
+        rangeMergeable && active.selectedRange
+          ? {
+              label: `⊟ 선택 영역 합치기 (${active.selectedRange.r2 - active.selectedRange.r1 + 1}×${active.selectedRange.c2 - active.selectedRange.c1 + 1})`,
+              action: () => {
+                if (active.selectedRange) mergeCellRange(active.selectedRange);
+              },
+            }
+          : {
+              label: "⊟ 칸 합치기 (끝 칸 선택)",
+              disabled: !cellId,
+              action: () => {
+                if (cellId) {
+                  selectCell(cellId, false, false);
+                  handleMergeToolbarClick();
+                }
+              },
+            },
+        {
+          label: canSplit ? `⊞ 칸 나누기 (${rSpan}×${cSpan})` : "⊞ 칸 나누기",
+          disabled: !canSplit,
+          action: () => {
+            if (clickedCell) splitMergedCell(clickedCell.cell_id);
+          },
+        },
+      ]);
     });
   }
 
@@ -3235,8 +3495,19 @@ window.addEventListener("mouseup", () => {
   }
 });
 
+window.addEventListener("mousedown", (e) => {
+  const menu = document.getElementById("table-ctx-menu");
+  if (menu && !(e.target as HTMLElement | null)?.closest("#table-ctx-menu")) {
+    closeTableContextMenu();
+  }
+});
+
+window.addEventListener("resize", closeTableContextMenu);
+window.addEventListener("blur", closeTableContextMenu);
+
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  closeTableContextMenu();
   const active = getActiveItem();
   if (!active) return;
   if (active.mergePickMode || active.selectedRange) {
