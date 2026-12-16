@@ -9,8 +9,9 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        entryFileNames: "assets/app.js",
-        assetFileNames: "assets/app[extname]",
+        entryFileNames: "assets/app-[hash].js",
+        chunkFileNames: "assets/chunk-[hash].js",
+        assetFileNames: "assets/app-[hash][extname]",
       },
     },
   },
