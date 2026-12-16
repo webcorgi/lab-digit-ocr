@@ -1580,7 +1580,7 @@ function insertRowAt(rawRow: number): void {
   }
   const prevRows = active.result.rows;
   const targetRow = Math.max(0, Math.min(prevRows, Math.floor(rawRow)));
-  pushUndoSnapshot(active, `${targetRow + 1}행 삽입`);
+  pushUndoSnapshot(active, `${targetRow + 1}행 추가`);
   const anchor = active.selectedRange ?? getActiveAnchorRect(active);
   const preferredCol = Math.min(anchor?.c1 ?? 0, Math.max(0, active.result.cols - 1));
 
@@ -1640,7 +1640,7 @@ function insertColAt(rawCol: number): void {
   }
   const prevCols = active.result.cols;
   const targetCol = Math.max(0, Math.min(prevCols, Math.floor(rawCol)));
-  pushUndoSnapshot(active, `${targetCol + 1}열 삽입`);
+  pushUndoSnapshot(active, `${targetCol + 1}열 추가`);
   const anchor = active.selectedRange ?? getActiveAnchorRect(active);
   const preferredRow = Math.min(anchor?.r1 ?? 0, Math.max(0, active.result.rows - 1));
 
@@ -3424,11 +3424,11 @@ function renderCenterStage(active: BatchItem | null): string {
     const isLast = c === res.cols - 1;
     const startBtn =
       c === 0
-        ? `<button type="button" class="hdr-ins-btn hdr-ins-col-start" data-insert-col="0" title="1열 왼쪽에 새 열 삽입" aria-label="1열 왼쪽에 열 삽입">+</button>`
+        ? `<button type="button" class="hdr-ins-btn hdr-ins-col-start" data-insert-col="0" title="1열 왼쪽에 새 열 추가" aria-label="1열 왼쪽에 열 추가">+</button>`
         : "";
-    const endTitle = isLast ? "맨 오른쪽에 새 열 추가" : `${c + 1}열과 ${c + 2}열 사이에 새 열 삽입`;
+    const endTitle = isLast ? "맨 오른쪽에 새 열 추가" : `${c + 1}열과 ${c + 2}열 사이에 새 열 추가`;
     const endBtn = `<button type="button" class="hdr-ins-btn hdr-ins-col-end" data-insert-col="${c + 1}" title="${endTitle}" aria-label="${endTitle}">+</button>`;
-    return `<th class="col-hdr ${isLast ? "is-last-col" : ""}" data-col-hdr="${c}" title="${c + 1}열 · 경계(+) 클릭 또는 우클릭으로 열 삽입">${startBtn}<span class="hdr-num">${c + 1}</span>${endBtn}</th>`;
+    return `<th class="col-hdr ${isLast ? "is-last-col" : ""}" data-col-hdr="${c}" title="${c + 1}열 · 경계(+) 클릭 또는 우클릭으로 열 추가">${startBtn}<span class="hdr-num">${c + 1}</span>${endBtn}</th>`;
   }).join("");
   const rowsHtml = Array.from({ length: res.rows }, (_, r) => {
     const tds: string[] = [];
@@ -3542,11 +3542,11 @@ function renderCenterStage(active: BatchItem | null): string {
     const isLastRow = r === res.rows - 1;
     const rowStartBtn =
       r === 0
-        ? `<button type="button" class="hdr-ins-btn hdr-ins-row-start" data-insert-row="0" title="1행 위에 새 행 삽입" aria-label="1행 위에 행 삽입">+</button>`
+        ? `<button type="button" class="hdr-ins-btn hdr-ins-row-start" data-insert-row="0" title="1행 위에 새 행 추가" aria-label="1행 위에 행 추가">+</button>`
         : "";
-    const rowEndTitle = isLastRow ? "맨 아래에 새 행 추가" : `${r + 1}행과 ${r + 2}행 사이에 새 행 삽입`;
+    const rowEndTitle = isLastRow ? "맨 아래에 새 행 추가" : `${r + 1}행과 ${r + 2}행 사이에 새 행 추가`;
     const rowEndBtn = `<button type="button" class="hdr-ins-btn hdr-ins-row-end" data-insert-row="${r + 1}" title="${rowEndTitle}" aria-label="${rowEndTitle}">+</button>`;
-    return `<tr><th class="row-hdr ${isLastRow ? "is-last-row" : ""}" data-row-hdr="${r}" title="${r + 1}행 · 경계(+) 클릭 또는 우클릭으로 행 삽입">${rowStartBtn}<span class="hdr-num">${r + 1}</span>${rowEndBtn}</th>${tds.join("")}</tr>`;
+    return `<tr><th class="row-hdr ${isLastRow ? "is-last-row" : ""}" data-row-hdr="${r}" title="${r + 1}행 · 경계(+) 클릭 또는 우클릭으로 행 추가">${rowStartBtn}<span class="hdr-num">${r + 1}</span>${rowEndBtn}</th>${tds.join("")}</tr>`;
   }).join("");
 
   const stageImgSrc = res.upright_image_base64 || active.previewUrl;
@@ -3626,15 +3626,15 @@ function renderCenterStage(active: BatchItem | null): string {
             <button type="button" class="tbl-tool-btn ${mergeBtnCls}" id="btn-merge-cell" ${active.mergePickMode || mergeableRange || canStartMerge ? "" : "disabled"} title="여러 칸을 드래그하거나 Shift+클릭해 합치기 (1칸 선택 후 누르면 합칠 끝 칸 선택)">${mergeBtnLabel}</button>
             <button type="button" class="tbl-tool-btn ${canSplitSelected ? "is-accent" : ""}" id="btn-split-cell" ${canSplitSelected ? "" : "disabled"} title="잘못 합쳐진 칸을 개별 칸으로 분리">${canSplitSelected ? `⊞ 나누기 (${selRSpan}×${selCSpan})` : "⊞ 나누기"}</button>
             <span class="tbl-tool-sep" aria-hidden="true"></span>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-row-above" title="선택 칸 바로 위에 새 행 삽입">↑ 위 행</button>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-row-below" title="선택 칸 바로 아래에 새 행 삽입">↓ 아래 행</button>
-            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-row" ${canDelRow ? "" : "disabled"} title="선택한 행 통째 삭제">− 행</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-row-above" title="선택 칸 바로 위에 새 행 추가">+ 위 행 추가</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-row-below" title="선택 칸 바로 아래에 새 행 추가">+ 아래 행 추가</button>
+            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-row" ${canDelRow ? "" : "disabled"} title="선택한 행 통째 삭제">− 행 삭제</button>
             <span class="tbl-tool-sep" aria-hidden="true"></span>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-col-left" title="선택 칸 바로 왼쪽에 새 열 삽입">← 왼 열</button>
-            <button type="button" class="tbl-tool-btn" id="btn-ins-col-right" title="선택 칸 바로 오른쪽에 새 열 삽입">→ 오른 열</button>
-            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-col" ${canDelCol ? "" : "disabled"} title="선택한 열 통째 삭제">− 열</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-left" title="선택 칸 바로 왼쪽에 새 열 추가">+ 왼쪽 열 추가</button>
+            <button type="button" class="tbl-tool-btn" id="btn-ins-col-right" title="선택 칸 바로 오른쪽에 새 열 추가">+ 오른쪽 열 추가</button>
+            <button type="button" class="tbl-tool-btn is-danger-hover" id="btn-del-col" ${canDelCol ? "" : "disabled"} title="선택한 열 통째 삭제">− 열 삭제</button>
             <span class="tbl-tool-sep" aria-hidden="true"></span>
-            <button type="button" class="tbl-tool-btn" id="btn-fill-down" title="선택 영역의 첫 행 값(또는 위 칸 값)으로 아래로 채우기 (Ctrl+D)">↓ 채우기</button>
+            <button type="button" class="tbl-tool-btn" id="btn-fill-down" title="선택 영역의 첫 행 값(또는 위 칸 값)으로 아래로 채우기 (Ctrl+D)">↓ 아래 채우기</button>
             <button type="button" class="tbl-tool-btn" id="btn-clear-sel" title="선택한 칸(또는 영역) 비우기 (Delete)">⌫ 비우기</button>
           </div>
           <span class="table-edit-tip ${active.mergePickMode || mergeableRange ? "is-highlight" : ""}" id="table-edit-tip">${editTipText}</span>
@@ -4346,8 +4346,8 @@ function bindEvents(): void {
         clientX,
         clientY,
         [
-          { label: `↑ ${r + 1}행 위에 행 삽입`, action: () => insertRowAt(r) },
-          { label: `↓ ${r + 1}행 아래에 행 삽입`, action: () => insertRowAt(r + 1) },
+          { label: `+ ${r + 1}행 위에 행 추가`, action: () => insertRowAt(r) },
+          { label: `+ ${r + 1}행 아래에 행 추가`, action: () => insertRowAt(r + 1) },
           { label: "", divider: true },
           {
             label: `✕ ${r + 1}행 삭제`,
@@ -4366,8 +4366,8 @@ function bindEvents(): void {
         clientX,
         clientY,
         [
-          { label: `← ${c + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(c) },
-          { label: `→ ${c + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(c + 1) },
+          { label: `+ ${c + 1}열 왼쪽에 열 추가`, action: () => insertColAt(c) },
+          { label: `+ ${c + 1}열 오른쪽에 열 추가`, action: () => insertColAt(c + 1) },
           { label: "", divider: true },
           {
             label: `✕ ${c + 1}열 삭제`,
@@ -4539,8 +4539,8 @@ function bindEvents(): void {
         if (!Number.isFinite(r)) return;
         e.preventDefault();
         openTableContextMenu(e.clientX, e.clientY, [
-          { label: `↑ ${r + 1}행 위에 행 삽입`, action: () => insertRowAt(r) },
-          { label: `↓ ${r + 1}행 아래에 행 삽입`, action: () => insertRowAt(r + 1) },
+          { label: `+ ${r + 1}행 위에 행 추가`, action: () => insertRowAt(r) },
+          { label: `+ ${r + 1}행 아래에 행 추가`, action: () => insertRowAt(r + 1) },
           { label: "", divider: true },
           {
             label: `✕ ${r + 1}행 삭제`,
@@ -4558,8 +4558,8 @@ function bindEvents(): void {
         if (!Number.isFinite(c)) return;
         e.preventDefault();
         openTableContextMenu(e.clientX, e.clientY, [
-          { label: `← ${c + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(c) },
-          { label: `→ ${c + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(c + 1) },
+          { label: `+ ${c + 1}열 왼쪽에 열 추가`, action: () => insertColAt(c) },
+          { label: `+ ${c + 1}열 오른쪽에 열 추가`, action: () => insertColAt(c + 1) },
           { label: "", divider: true },
           {
             label: `✕ ${c + 1}열 삭제`,
@@ -4607,10 +4607,10 @@ function bindEvents(): void {
           : `✕ ${effectiveRect.c1 + 1}열 삭제`;
 
       openTableContextMenu(e.clientX, e.clientY, [
-        { label: `↑ ${effectiveRect.r1 + 1}행 위에 행 삽입`, action: () => insertRowAt(effectiveRect.r1) },
-        { label: `↓ ${effectiveRect.r2 + 1}행 아래에 행 삽입`, action: () => insertRowAt(effectiveRect.r2 + 1) },
-        { label: `← ${effectiveRect.c1 + 1}열 왼쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c1) },
-        { label: `→ ${effectiveRect.c2 + 1}열 오른쪽에 열 삽입`, action: () => insertColAt(effectiveRect.c2 + 1) },
+        { label: `+ ${effectiveRect.r1 + 1}행 위에 행 추가`, action: () => insertRowAt(effectiveRect.r1) },
+        { label: `+ ${effectiveRect.r2 + 1}행 아래에 행 추가`, action: () => insertRowAt(effectiveRect.r2 + 1) },
+        { label: `+ ${effectiveRect.c1 + 1}열 왼쪽에 열 추가`, action: () => insertColAt(effectiveRect.c1) },
+        { label: `+ ${effectiveRect.c2 + 1}열 오른쪽에 열 추가`, action: () => insertColAt(effectiveRect.c2 + 1) },
         { label: "", divider: true },
         {
           label: "↓ 아래로 채우기 (Ctrl+D)",
